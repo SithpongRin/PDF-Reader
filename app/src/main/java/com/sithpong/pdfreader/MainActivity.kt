@@ -81,6 +81,16 @@ class MainActivity : Activity() {
         updateUi.autoCheck()
     }
 
+    override fun onPause() {
+        super.onPause()
+        updateUi.onPause()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        updateUi.onDestroy()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("tab", tab)
@@ -145,12 +155,16 @@ class MainActivity : Activity() {
             grant.visibility = View.VISIBLE
             return
         }
-        allPdfs?.let { showItems(pdfItems(it), getString(R.string.empty_all)) }
-        if (scanning) return
-        if (allPdfs == null) {
-            loading.visibility = View.VISIBLE
+        val cached = allPdfs
+        if (cached != null) {
+            showItems(pdfItems(cached), getString(R.string.empty_all))
+        } else {
+            // First scan still running (or about to start): clear the old tab's list and show progress.
+            adapter.items = emptyList()
             empty.visibility = View.GONE
+            loading.visibility = View.VISIBLE
         }
+        if (scanning) return
         scanning = true
         thread(name = "pdf-scan") {
             val found = runCatching { PdfScanner.scan(this) }.getOrDefault(emptyList())

@@ -16,6 +16,8 @@ import androidx.annotation.RequiresApi
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Thin wrapper around the built-in Android [PdfRenderer].
@@ -40,7 +42,9 @@ class PdfEngine(context: Context) {
 
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
-    @Volatile private var closed = false
+    private val closed = AtomicBoolean(false)
+    /** Private copy of a non-seekable document; one per engine, deleted on close. */
+    private var cacheCopy: File? = null
 
     /** Page sizes in PDF points. Written once on the render thread before [OpenResult.Success]. */
     @Volatile var pageWidths = FloatArray(0); private set
@@ -48,20 +52,26 @@ class PdfEngine(context: Context) {
     val pageCount get() = pageWidths.size
 
     fun open(uri: Uri, password: String?, callback: (OpenResult) -> Unit) {
-        executor.execute {
+        submit {
             val result = try {
                 openInternal(uri, password)
             } catch (t: Throwable) {
                 OpenResult.Failed(t)
             }
-            main.post { if (!closed) callback(result) }
+            main.post { if (!closed.get()) callback(result) }
         }
     }
 
     private fun openInternal(uri: Uri, password: String?): OpenResult {
-        closeRenderer()
-        val first = tryOpen(openFd(uri), password)
-        if (first !is OpenResult.Failed) return first
+        closeRenderer(deleteCopy = false)
+        // Already copied (e.g. password retry): use the copy directly.
+        cacheCopy?.let { return tryOpen(ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY), password) }
+        val first = try {
+            tryOpen(openFd(uri), password)
+        } catch (t: Throwable) {
+            OpenResult.Failed(t)
+        }
+        if (first !is OpenResult.Failed || uri.scheme == "file") return first
         // Some apps (Telegram, Gmail, …) hand out non-seekable streams. Copy to cache and retry.
         val copy = copyToCache(uri)
         return tryOpen(ParcelFileDescriptor.open(copy, ParcelFileDescriptor.MODE_READ_ONLY), password)
@@ -76,13 +86,15 @@ class PdfEngine(context: Context) {
         }
 
     private fun tryOpen(fd: ParcelFileDescriptor, password: String?): OpenResult {
+        var r: PdfRenderer? = null
         try {
-            val r = if (Build.VERSION.SDK_INT >= 35 && password != null) {
+            r = if (Build.VERSION.SDK_INT >= 35 && password != null) {
                 openWithPassword(fd, password)
             } else {
                 PdfRenderer(fd)
             }
             val n = r.pageCount
+            if (n <= 0) throw IllegalStateException("PDF has no pages")
             val w = FloatArray(n)
             val h = FloatArray(n)
             for (i in 0 until n) {
@@ -97,10 +109,12 @@ class PdfEngine(context: Context) {
             pageHeights = h
             return OpenResult.Success(n)
         } catch (e: SecurityException) {
+            try { r?.close() } catch (_: Throwable) {}
             fd.closeQuietly()
             return if (Build.VERSION.SDK_INT >= 35) OpenResult.NeedsPassword(password != null)
             else OpenResult.PasswordUnsupported
         } catch (t: Throwable) {
+            try { r?.close() } catch (_: Throwable) {}
             fd.closeQuietly()
             return OpenResult.Failed(t)
         }
@@ -111,16 +125,27 @@ class PdfEngine(context: Context) {
         PdfRenderer(fd, LoadParams.Builder().setPassword(password).build())
 
     private fun copyToCache(uri: Uri): File {
-        val out = File(appContext.cacheDir, "opened.pdf")
-        appContext.contentResolver.openInputStream(uri)!!.use { input ->
-            out.outputStream().use { input.copyTo(it, 256 * 1024) }
+        val out = File.createTempFile("opened-", ".pdf", appContext.cacheDir)
+        try {
+            val input = appContext.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Cannot read $uri")
+            input.use { inp -> out.outputStream().use { inp.copyTo(it, 256 * 1024) } }
+        } catch (t: Throwable) {
+            out.delete()
+            throw t
         }
+        cacheCopy = out
         return out
     }
 
-    /** Runs [task] on the render thread (FIFO). */
+    /** Runs [task] on the render thread (FIFO). Silently ignored after [close]. */
     fun submit(task: Runnable) {
-        if (!closed) executor.execute { if (!closed) task.run() }
+        if (closed.get()) return
+        try {
+            executor.execute { if (!closed.get()) task.run() }
+        } catch (_: RejectedExecutionException) {
+            // Engine was closed concurrently; nothing to do.
+        }
     }
 
     /** Render a whole page into a [width]x[height] bitmap. Render thread only. */
@@ -158,16 +183,23 @@ class PdfEngine(context: Context) {
     }
 
     fun close() {
-        closed = true
-        executor.execute { closeRenderer() }
+        if (!closed.compareAndSet(false, true)) return
+        try {
+            executor.execute { closeRenderer(deleteCopy = true) }
+        } catch (_: RejectedExecutionException) {
+        }
         executor.shutdown()
     }
 
-    private fun closeRenderer() {
+    private fun closeRenderer(deleteCopy: Boolean) {
         try { renderer?.close() } catch (_: Throwable) {}
         pfd.closeQuietly()
         renderer = null
         pfd = null
+        if (deleteCopy) {
+            cacheCopy?.delete()
+            cacheCopy = null
+        }
     }
 
     private fun ParcelFileDescriptor?.closeQuietly() {

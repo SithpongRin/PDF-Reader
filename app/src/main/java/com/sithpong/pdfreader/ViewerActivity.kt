@@ -57,7 +57,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
     private var bookmarks = emptySet<Int>()
 
     // search state
-    private var searchToken = 0
+    @Volatile private var searchToken = 0
     private val matchList = ArrayList<Pair<Int, RectF>>()
     private val matchMap = HashMap<Int, List<RectF>>()
     private var matchIndex = -1
@@ -93,6 +93,11 @@ class ViewerActivity : Activity(), DocumentView.Listener {
         applyInsets()
         val padListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             doc.setContentPadding(topBar.height, bottomBar.height)
+            // After rotation the bars change height: keep hidden bars fully off screen.
+            if (!barsVisible) {
+                topBar.translationY = -topBar.height.toFloat()
+                bottomBar.translationY = bottomBar.height.toFloat()
+            }
         }
         topBar.addOnLayoutChangeListener(padListener)
         bottomBar.addOnLayoutChangeListener(padListener)
@@ -132,6 +137,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
         val u = uri ?: return
         findViewById<View>(R.id.loading).visibility = View.VISIBLE
         engine.open(u, password) { result ->
+            if (isFinishing || isDestroyed) return@open
             findViewById<View>(R.id.loading).visibility = View.GONE
             when (result) {
                 is PdfEngine.OpenResult.Success -> onOpened(result.pageCount)

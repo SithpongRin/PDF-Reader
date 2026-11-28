@@ -1,5 +1,7 @@
 package com.sithpong.pdfreader.pdf
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
@@ -18,6 +20,7 @@ import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.OverScroller
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -65,6 +68,8 @@ class DocumentView @JvmOverloads constructor(
             field = value
             bitmapPaint.colorFilter = if (value) invertFilter else null
             pagePaint.color = if (value) Color.BLACK else Color.WHITE
+            // Keep the gaps between pages dark too, even in the light app theme.
+            setBackgroundColor(if (value) NIGHT_BG else Color.TRANSPARENT)
             invalidate()
         }
 
@@ -80,8 +85,9 @@ class DocumentView @JvmOverloads constructor(
     private var rects: Array<RectF> = emptyArray()
     private var docW = 0f
     private var docH = 0f
-    private var layoutGen = 0
+    @Volatile private var layoutGen = 0
     private var pendingPage = 0
+    private val failedPages = HashSet<Int>()
     private var padTop = 0
     private var padBottom = 0
 
@@ -142,6 +148,11 @@ class DocumentView @JvmOverloads constructor(
 
         override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
             stopMotion()
+            edgePull = 0f
+            // A page snap may have been interrupted: zoom into the page that is actually shown.
+            if (horizontal && scale <= 1.01f && width > 0) {
+                hPage = (sx / width).roundToInt().coerceIn(0, max(0, pageCount - 1))
+            }
             lastFx = d.focusX
             lastFy = d.focusY
             scaledThisGesture = true
@@ -274,7 +285,8 @@ class DocumentView @JvmOverloads constructor(
     }
 
     fun release() {
-        animator?.cancel()
+        stopMotion()
+        removeCallbacks(detailRunnable)
         engine = null
         cache.evictAll()
         details.clear()
@@ -296,6 +308,7 @@ class DocumentView @JvmOverloads constructor(
         layoutGen++
         cache.evictAll()
         pendingBase.clear()
+        failedPages.clear()
         details.clear()
         stopMotion()
         scale = 1f
@@ -365,7 +378,9 @@ class DocumentView @JvmOverloads constructor(
             val (x0, x1) = xBounds()
             val want = sx + dx
             sx = want.coerceIn(x0, x1)
-            edgePull += want - sx
+            val overflow = want - sx
+            // Only count pulling while pressed against an edge; moving back inside resets it.
+            edgePull = if (overflow != 0f) edgePull + overflow else 0f
         } else {
             sx += dx
         }
@@ -450,7 +465,7 @@ class DocumentView @JvmOverloads constructor(
         scaleDetector.onTouchEvent(e)
         gestureDetector.onTouchEvent(e)
         if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
-            if (!flungThisGesture && animator?.isRunning != true) settle(0f)
+            if (!flungThisGesture && animator?.isRunning != true) settle(0f, 0f)
             scheduleDetail()
         }
         return true
@@ -466,14 +481,15 @@ class DocumentView @JvmOverloads constructor(
     private fun fling(vx: Float, vy: Float) {
         if (horizontal) {
             if (scale <= 1.01f) {
-                settle(vx)
+                settle(vx, vy)
                 return
             }
             val (x0, x1) = xBounds()
-            if (vx < -flingThreshold && sx >= x1 - 1f && hPage < pageCount - 1) {
+            val sideways = abs(vx) > abs(vy)
+            if (sideways && vx < -flingThreshold && sx >= x1 - 1f && hPage < pageCount - 1) {
                 switchPage(hPage + 1); return
             }
-            if (vx > flingThreshold && sx <= x0 + 1f && hPage > 0) {
+            if (sideways && vx > flingThreshold && sx <= x0 + 1f && hPage > 0) {
                 switchPage(hPage - 1); return
             }
         }
@@ -488,11 +504,15 @@ class DocumentView @JvmOverloads constructor(
     }
 
     /** Horizontal mode: snap to a page after the finger lifts. */
-    private fun settle(vx: Float) {
+    private fun settle(vx: Float, vy: Float) {
         if (!horizontal || rects.isEmpty()) return
         if (scale <= 1.01f) {
-            var target = (sx / width).roundToInt()
-            if (abs(vx) > flingThreshold) target = if (vx < 0) hPage + 1 else hPage - 1
+            val pos = sx / width
+            var target = pos.roundToInt()
+            if (abs(vx) > flingThreshold && abs(vx) > abs(vy)) {
+                // Fling goes to the next page in the fling direction from where the page is now.
+                target = if (vx < 0) floor(pos).toInt() + 1 else ceil(pos).toInt() - 1
+            }
             animateToPage(target.coerceIn(0, pageCount - 1))
         } else {
             val limit = width * 0.18f
@@ -501,28 +521,22 @@ class DocumentView @JvmOverloads constructor(
         }
     }
 
+    /** Zoomed-in page change: reset zoom and jump to the neighbouring page. */
     private fun switchPage(page: Int) {
         stopMotion()
-        val fromScale = scale
         scale = 1f
-        sx = hPage * width.toFloat()
         details.clear()
-        if (fromScale > 1.01f) {
-            hPage = page
-            sx = page * width.toFloat()
-            clamp()
-            afterViewportChange()
-            scheduleDetail()
-        } else {
-            animateToPage(page)
-        }
+        hPage = page
+        sx = page * width.toFloat()
+        clamp()
+        afterViewportChange()
+        scheduleDetail()
     }
 
     private fun animateToPage(page: Int) {
         stopMotion()
-        val from = sx
         val to = page * width.toFloat()
-        animator = ValueAnimator.ofFloat(from, to).apply {
+        animator = ValueAnimator.ofFloat(sx, to).apply {
             duration = 220
             interpolator = DecelerateInterpolator()
             addUpdateListener {
@@ -530,8 +544,12 @@ class DocumentView @JvmOverloads constructor(
                 sy = 0f
                 afterViewportChange()
             }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(a: android.animation.Animator) {
+            addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(a: Animator) { cancelled = true }
+                override fun onAnimationEnd(a: Animator) {
+                    // cancel() also calls onAnimationEnd: don't jump under the user's finger.
+                    if (cancelled) return
                     hPage = page
                     sx = to
                     afterViewportChange()
@@ -551,9 +569,11 @@ class DocumentView @JvmOverloads constructor(
                 // Keep the tapped point fixed while zooming.
                 zoomTo(it.animatedValue as Float, fx, fy, fx, fy)
             }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(a: android.animation.Animator) {
-                    scheduleDetail()
+            addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(a: Animator) { cancelled = true }
+                override fun onAnimationEnd(a: Animator) {
+                    if (!cancelled) scheduleDetail()
                 }
             })
             start()
@@ -647,7 +667,7 @@ class DocumentView @JvmOverloads constructor(
     }
 
     private fun requestBase(eng: PdfEngine, i: Int) {
-        if (!pendingBase.add(i)) return
+        if (i in failedPages || !pendingBase.add(i)) return
         val gen = layoutGen
         val (w, h) = baseSize(i)
         eng.submit {
@@ -659,9 +679,12 @@ class DocumentView @JvmOverloads constructor(
             post {
                 if (gen != layoutGen) return@post
                 pendingBase.remove(i)
-                if (bmp != null) {
+                if (bmp == null) {
+                    failedPages.add(i) // don't retry a broken page on every frame
+                } else {
                     cache.put(i, bmp)
-                    invalidate()
+                    // Prefetched pages off screen don't need a redraw (avoids evict/redraw loops).
+                    if (i in visibleRange()) invalidate()
                 }
             }
         }
@@ -720,13 +743,14 @@ class DocumentView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        stopMotion()
         removeCallbacks(detailRunnable)
-        animator?.cancel()
     }
 
     companion object {
         private const val MAX_BASE_PIXELS = 3_000_000f
         private const val MAX_SIDE = 4096f
+        private const val NIGHT_BG = 0xFF0E0E10.toInt()
 
         private fun cacheBytes(): Int {
             val max = Runtime.getRuntime().maxMemory()

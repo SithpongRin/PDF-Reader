@@ -7,6 +7,9 @@ plugins {
 
 // Version comes from -PappVersion=1.2.3 (used by GitHub Actions), default below.
 val appVersion: String = (project.findProperty("appVersion") as String?) ?: "1.0.0"
+require(Regex("""\d{1,3}\.\d{1,2}\.\d{1,2}""").matches(appVersion)) {
+    "appVersion must look like 1.2.3 with minor/patch 0-99 (got $appVersion)"
+}
 val appVersionCode: Int = appVersion.split(".").map { it.toIntOrNull() ?: 0 }
     .let { p -> (p.getOrElse(0) { 0 } * 10000) + (p.getOrElse(1) { 0 } * 100) + p.getOrElse(2) { 0 } }
 

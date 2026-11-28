@@ -86,26 +86,51 @@ object Updater {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
         val out = File(dir, "PDF-Reader-${release.version}.apk")
+        try {
+            downloadTo(out, release, isCancelled, progress)
+            verify(context, out)
+        } catch (e: Exception) {
+            out.delete() // never leave a partial or invalid APK behind
+            throw e
+        }
+        return out
+    }
+
+    private fun downloadTo(
+        out: File,
+        release: Release,
+        isCancelled: () -> Boolean,
+        progress: (Long, Long) -> Unit,
+    ) {
         var url = URL(release.apkUrl)
         var conn: HttpURLConnection
-        // Follow redirects manually (GitHub -> objects.githubusercontent.com).
+        // Follow redirects manually (GitHub -> objects.githubusercontent.com), HTTPS only.
         var hops = 0
         while (true) {
+            if (url.protocol != "https") throw IOException("Refusing non-HTTPS download")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "PDF-Reader-Android")
             }
-            val code = conn.responseCode
+            val code = try {
+                conn.responseCode
+            } catch (e: IOException) {
+                conn.disconnect(); throw e
+            }
             if (code in 300..399 && hops++ < 5) {
-                val loc = conn.getHeaderField("Location") ?: throw IOException("Bad redirect")
+                val loc = conn.getHeaderField("Location")
                 conn.disconnect()
+                if (loc == null) throw IOException("Bad redirect")
                 url = URL(url, loc)
                 continue
             }
-            if (code == 404) throw FileNotFoundException("APK not found")
-            if (code != 200) throw IOException("HTTP $code")
+            if (code != 200) {
+                conn.disconnect()
+                if (code == 404) throw FileNotFoundException("APK not found")
+                throw IOException("HTTP $code")
+            }
             break
         }
         try {
@@ -132,8 +157,6 @@ object Updater {
         } finally {
             conn.disconnect()
         }
-        verify(context, out)
-        return out
     }
 
     /** Make sure the file is really a newer build of this app before installing. */
@@ -159,7 +182,8 @@ object Updater {
             }
         }
         val sessionId = installer.createSession(params)
-        installer.openSession(sessionId).use { session ->
+        val session = installer.openSession(sessionId)
+        try {
             session.openWrite("base.apk", 0, apk.length()).use { out ->
                 apk.inputStream().use { it.copyTo(out, 256 * 1024) }
                 session.fsync(out)
@@ -169,6 +193,11 @@ object Updater {
                 (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
             val pending = PendingIntent.getBroadcast(context, sessionId, intent, flags)
             session.commit(pending.intentSender)
+            session.close()
+        } catch (e: Exception) {
+            // Don't leak half-written sessions (the system limits how many an app may have).
+            try { session.abandon() } catch (_: Exception) {}
+            throw e
         }
     }
 }

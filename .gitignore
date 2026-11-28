@@ -14,3 +14,4 @@ captures/
 keystore.properties
 
 .gradle-tmp/
+*.apk

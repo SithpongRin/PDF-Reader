@@ -23,6 +23,7 @@
     <string name="update_available">Update available</string>
     <string name="update_now">Update now</string>
     <string name="downloading">Downloading update…</string>
+    <string name="download_progress">%1$s / %2$s</string>
     <string name="download_failed">Download failed. Please try again.</string>
     <string name="install_permission_msg">To install updates, allow PDF Reader to install apps. Turn on “Allow from this source”, then come back.</string>
     <string name="open_settings">Open settings</string>
