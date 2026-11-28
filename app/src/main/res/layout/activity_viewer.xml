@@ -143,9 +143,10 @@
         android:background="@color/bar_bg"
         android:elevation="4dp"
         android:gravity="center_vertical"
-        android:minHeight="56dp"
         android:orientation="horizontal"
-        android:paddingHorizontal="12dp">
+        android:paddingStart="12dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp">
 
         <TextView
             android:id="@+id/pageLabel"
@@ -153,16 +154,19 @@
             android:layout_height="40dp"
             android:background="@drawable/bg_chip"
             android:gravity="center"
-            android:minWidth="76dp"
-            android:paddingHorizontal="12dp"
+            android:minWidth="72dp"
+            android:paddingHorizontal="10dp"
             android:textColor="@color/text"
             android:textSize="14sp" />
 
-        <SeekBar
-            android:id="@+id/seek"
+        <!-- Small page previews: swipe sideways, tap to jump -->
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/thumbs"
             android:layout_width="0dp"
-            android:layout_height="wrap_content"
+            android:layout_height="88dp"
             android:layout_marginStart="8dp"
-            android:layout_weight="1" />
+            android:layout_weight="1"
+            android:clipToPadding="false"
+            android:paddingEnd="8dp" />
     </LinearLayout>
 </FrameLayout>

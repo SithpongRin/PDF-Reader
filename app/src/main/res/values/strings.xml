@@ -28,6 +28,9 @@
     <string name="install_permission_msg">To install updates, allow PDF Reader to install apps. Turn on “Allow from this source”, then come back.</string>
     <string name="open_settings">Open settings</string>
     <string name="remove_from_recent">Remove from recent</string>
+    <string name="remove_bookmark">Remove bookmark</string>
+    <string name="rename">Rename</string>
+    <string name="just_now">Just now</string>
     <string name="go_to_page">Go to page</string>
     <string name="page_number_hint">Page number</string>
     <string name="search_hint">Search in document</string>

@@ -11,8 +11,9 @@ class Library(context: Context) {
     data class Recent(val uri: String, val name: String, val page: Int, val pageCount: Int, val time: Long)
     data class Bookmark(val uri: String, val name: String, val page: Int)
 
+    private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences("library", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("library", Context.MODE_PRIVATE)
 
     // ---------------- settings ----------------
     var horizontalMode: Boolean
@@ -46,9 +47,23 @@ class Library(context: Context) {
         val list = recents().filter { it.uri != uri }.toMutableList()
         list.add(0, Recent(uri, name, page, pageCount, System.currentTimeMillis()))
         saveRecents(list.take(MAX_RECENTS))
+        if (list.size > MAX_RECENTS) cleanUpCopies()
     }
 
-    fun removeRecent(uri: String) = saveRecents(recents().filter { it.uri != uri })
+    fun removeRecent(uri: String) {
+        saveRecents(recents().filter { it.uri != uri })
+        cleanUpCopies()
+    }
+
+    /** Saved display name for [uri], if the user (or the app) named it before. */
+    fun nameFor(uri: String): String? =
+        recents().firstOrNull { it.uri == uri }?.name ?: bookmarks().firstOrNull { it.uri == uri }?.name
+
+    /** Rename a document everywhere it is listed. */
+    fun rename(uri: String, name: String) {
+        saveRecents(recents().map { if (it.uri == uri) it.copy(name = name) else it })
+        saveBookmarks(bookmarks().map { if (it.uri == uri) it.copy(name = name) else it })
+    }
 
     private fun saveRecents(list: List<Recent>) {
         val arr = JSONArray()
@@ -59,6 +74,12 @@ class Library(context: Context) {
             )
         }
         prefs.edit().putString("recents", arr.toString()).apply()
+    }
+
+    /** Delete private copies of files that are no longer in Recent or Bookmarks. */
+    private fun cleanUpCopies() {
+        val used = recents().map { it.uri }.toSet() + bookmarks().map { it.uri }
+        DocStore.cleanUp(appContext, used)
     }
 
     // ---------------- bookmarks ----------------
@@ -85,7 +106,10 @@ class Library(context: Context) {
         return added
     }
 
-    fun removeBookmark(b: Bookmark) = saveBookmarks(bookmarks().filter { it != b })
+    fun removeBookmark(b: Bookmark) {
+        saveBookmarks(bookmarks().filter { it != b })
+        cleanUpCopies()
+    }
 
     private fun saveBookmarks(list: List<Bookmark>) {
         val arr = JSONArray()

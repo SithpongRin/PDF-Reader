@@ -15,9 +15,12 @@ import android.os.ParcelFileDescriptor
 import androidx.annotation.RequiresApi
 import java.io.File
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Thin wrapper around the built-in Android [PdfRenderer].
@@ -34,11 +37,21 @@ class PdfEngine(context: Context) {
         data class Failed(val error: Throwable) : OpenResult()
     }
 
+    /** Work order on the render thread: visible pages first, then search, then thumbnails. */
+    enum class Priority { HIGH, SEARCH, THUMB }
+
+    private class Job(val priority: Int, val seq: Long, val body: Runnable) : Runnable, Comparable<Job> {
+        override fun run() = body.run()
+        override fun compareTo(other: Job): Int =
+            if (priority != other.priority) priority.compareTo(other.priority) else seq.compareTo(other.seq)
+    }
+
     private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val executor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "pdf-render").apply { priority = Thread.NORM_PRIORITY - 1 }
-    }
+    private val seq = AtomicLong()
+    private val executor: ExecutorService = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, PriorityBlockingQueue<Runnable>(),
+    ) { r -> Thread(r, "pdf-render").apply { priority = Thread.NORM_PRIORITY - 1 } }
 
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
@@ -138,11 +151,11 @@ class PdfEngine(context: Context) {
         return out
     }
 
-    /** Runs [task] on the render thread (FIFO). Silently ignored after [close]. */
-    fun submit(task: Runnable) {
+    /** Runs [task] on the render thread, by [priority] then FIFO. Silently ignored after [close]. */
+    fun submit(priority: Priority = Priority.HIGH, task: Runnable) {
         if (closed.get()) return
         try {
-            executor.execute { if (!closed.get()) task.run() }
+            executor.execute(Job(priority.ordinal, seq.incrementAndGet(), Runnable { if (!closed.get()) task.run() }))
         } catch (_: RejectedExecutionException) {
             // Engine was closed concurrently; nothing to do.
         }
@@ -185,7 +198,8 @@ class PdfEngine(context: Context) {
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         try {
-            executor.execute { closeRenderer(deleteCopy = true) }
+            // Highest priority (-1) so it runs before any queued work, which is skipped anyway.
+            executor.execute(Job(-1, seq.incrementAndGet(), Runnable { closeRenderer(deleteCopy = true) }))
         } catch (_: RejectedExecutionException) {
         }
         executor.shutdown()

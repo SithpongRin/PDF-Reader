@@ -141,7 +141,9 @@ class MainActivity : Activity() {
 
     private fun recentItems() = library.recents().map {
         val pages = if (it.pageCount > 0) "Page ${it.page + 1} of ${it.pageCount}" else ""
-        val time = DateUtils.getRelativeTimeSpanString(it.time, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+        val now = System.currentTimeMillis()
+        val time = if (now - it.time < DateUtils.MINUTE_IN_MILLIS) getString(R.string.just_now)
+        else DateUtils.getRelativeTimeSpanString(it.time, now, DateUtils.MINUTE_IN_MILLIS)
         PdfListAdapter.Item("r:" + it.uri, it.name, listOf(pages, time).filter { s -> s.isNotEmpty() }.joinToString(" · "), it.uri, it.page)
     }
 
@@ -217,21 +219,22 @@ class MainActivity : Activity() {
     }
 
     private fun onLongPress(item: PdfListAdapter.Item) {
-        when (tab) {
-            TAB_RECENT -> confirm(getString(R.string.remove_from_recent)) {
-                library.removeRecent(item.uri); selectTab(tab)
-            }
-            TAB_BOOKMARKS -> confirm("Remove bookmark?") {
-                (item.payload as? Library.Bookmark)?.let { library.removeBookmark(it) }; selectTab(tab)
-            }
-        }
-    }
-
-    private fun confirm(message: String, action: () -> Unit) {
+        if (tab == TAB_ALL) return
+        val removeLabel = if (tab == TAB_RECENT) getString(R.string.remove_from_recent) else getString(R.string.remove_bookmark)
         AlertDialog.Builder(this)
-            .setMessage(message)
-            .setPositiveButton(R.string.ok) { _, _ -> action() }
-            .setNegativeButton(R.string.cancel, null)
+            .setTitle(item.title)
+            .setItems(arrayOf(getString(R.string.rename), removeLabel)) { _, which ->
+                when (which) {
+                    0 -> showRenameDialog(this, item.title) { newName ->
+                        library.rename(item.uri, newName); selectTab(tab)
+                    }
+                    1 -> if (tab == TAB_RECENT) {
+                        library.removeRecent(item.uri); selectTab(tab)
+                    } else {
+                        (item.payload as? Library.Bookmark)?.let { library.removeBookmark(it) }; selectTab(tab)
+                    }
+                }
+            }
             .show()
     }
 

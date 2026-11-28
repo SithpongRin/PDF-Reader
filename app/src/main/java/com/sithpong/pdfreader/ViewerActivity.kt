@@ -18,7 +18,6 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.PopupMenu
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.IntentCompat
@@ -27,7 +26,10 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.updatePadding
+import com.sithpong.pdfreader.data.DocStore
 import com.sithpong.pdfreader.data.Library
+import com.sithpong.pdfreader.data.PdfTitle
+import kotlin.concurrent.thread
 import com.sithpong.pdfreader.pdf.DocumentView
 import com.sithpong.pdfreader.pdf.PdfEngine
 import java.io.File
@@ -45,7 +47,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
     private lateinit var searchCount: TextView
     private lateinit var pageLabel: TextView
     private lateinit var pageBadge: TextView
-    private lateinit var seek: SeekBar
+    private lateinit var thumbs: ThumbnailAdapter
     private lateinit var bookmarkButton: ImageButton
     private lateinit var insetsController: WindowInsetsControllerCompat
 
@@ -79,7 +81,6 @@ class ViewerActivity : Activity(), DocumentView.Listener {
         searchCount = findViewById(R.id.searchCount)
         pageLabel = findViewById(R.id.pageLabel)
         pageBadge = findViewById(R.id.pageBadge)
-        seek = findViewById(R.id.seek)
         bookmarkButton = findViewById(R.id.bookmark)
         insetsController = WindowInsetsControllerCompat(window, doc).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -107,11 +108,45 @@ class ViewerActivity : Activity(), DocumentView.Listener {
             fail()
             return
         }
-        uri = target
-        uriKey = target.toString()
-        name = intent.getStringExtra(EXTRA_NAME) ?: queryName(target) ?: "PDF"
-        findViewById<TextView>(R.id.title).text = name
-        openDocument(null)
+        prepareAndOpen(target)
+    }
+
+    /**
+     * Files sent by other apps (Telegram…) can only be read once, so we keep a private copy
+     * that can be reopened from Recent. Also find a readable name for files called "5_6078….pdf".
+     */
+    private fun prepareAndOpen(target: Uri) {
+        findViewById<View>(R.id.loading).visibility = View.VISIBLE
+        val fromOtherApp = intent.getStringExtra(EXTRA_URI) == null
+        val givenName = intent.getStringExtra(EXTRA_NAME) ?: intent.getStringExtra(Intent.EXTRA_TITLE)
+        val ctx = applicationContext
+        thread(name = "prepare-doc") {
+            var u = target
+            var file: File? = if (target.scheme == "file") target.path?.let { File(it) } else null
+            val rawName = givenName ?: queryName(target)
+            if (fromOtherApp && target.scheme == "content" &&
+                !DocStore.isStable(ctx, target) && !DocStore.tryPersist(ctx, target)
+            ) {
+                runCatching { DocStore.import(ctx, target, rawName) }.onSuccess {
+                    file = it
+                    u = Uri.fromFile(it)
+                }
+            }
+            val saved = library.nameFor(u.toString())
+            var title = saved ?: rawName
+            val f = file
+            if (saved == null && f != null && (title == null || PdfTitle.looksMeaningless(title))) {
+                PdfTitle.read(f)?.let { title = it }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                uri = u
+                uriKey = u.toString()
+                name = title ?: "PDF"
+                findViewById<TextView>(R.id.title).text = name
+                openDocument(null)
+            }
+        }
     }
 
     private fun resolveUri(i: Intent): Uri? {
@@ -160,7 +195,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
         bookmarks = library.bookmarkedPages(uriKey)
         val requested = intent.getIntExtra(EXTRA_PAGE, -1)
         val start = if (requested >= 0) requested else library.lastPage(uriKey)
-        seek.max = (pageCount - 1).coerceAtLeast(0)
+        thumbs.setPageCount(pageCount)
         doc.setDocument(engine, start)
         onPageChanged(doc.currentPage, pageCount)
         library.touch(uriKey, name, doc.currentPage, pageCount)
@@ -204,6 +239,15 @@ class ViewerActivity : Activity(), DocumentView.Listener {
         findViewById<View>(R.id.prevMatch).setOnClickListener { stepMatch(-1) }
         findViewById<View>(R.id.nextMatch).setOnClickListener { stepMatch(1) }
         bookmarkButton.setOnClickListener { toggleBookmark() }
+        findViewById<TextView>(R.id.title).setOnClickListener {
+            if (!opened) return@setOnClickListener
+            showRenameDialog(this, name) { newName ->
+                name = newName
+                findViewById<TextView>(R.id.title).text = newName
+                library.touch(uriKey, newName, doc.currentPage, doc.pageCount)
+                library.rename(uriKey, newName)
+            }
+        }
         pageLabel.setOnClickListener { askGoToPage() }
 
         searchInput.setOnEditorActionListener { _, actionId, event ->
@@ -216,19 +260,8 @@ class ViewerActivity : Activity(), DocumentView.Listener {
             } else false
         }
 
-        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    pageLabel.text = "${progress + 1} / ${doc.pageCount}"
-                    showBadge(progress)
-                }
-            }
-
-            override fun onStartTrackingTouch(s: SeekBar) {}
-            override fun onStopTrackingTouch(s: SeekBar) {
-                doc.goToPage(s.progress)
-            }
-        })
+        thumbs = ThumbnailAdapter(engine, findViewById(R.id.thumbs)) { page -> doc.goToPage(page) }
+        thumbs.nightMode = library.nightMode
     }
 
     private fun applyInsets() {
@@ -265,7 +298,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
 
     override fun onPageChanged(page: Int, pageCount: Int) {
         pageLabel.text = "${page + 1} / $pageCount"
-        seek.progress = page
+        thumbs.setCurrent(page)
         bookmarkButton.setImageResource(if (page in bookmarks) R.drawable.ic_bookmark else R.drawable.ic_bookmark_border)
         if (!barsVisible) showBadge(page)
     }
@@ -289,6 +322,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
             when (it.itemId) {
                 1 -> {
                     doc.nightMode = !doc.nightMode
+                    thumbs.nightMode = doc.nightMode
                     library.nightMode = doc.nightMode
                 }
                 2 -> {
@@ -393,7 +427,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
     /** Searches one page at a time so page rendering can run in between. */
     private fun searchPageAsync(token: Int, query: String, page: Int, count: Int) {
         if (Build.VERSION.SDK_INT < 35) return
-        engine.submit {
+        engine.submit(PdfEngine.Priority.SEARCH) {
             if (token != searchToken) return@submit
             val rects = try { engine.searchPage(page, query) } catch (_: Throwable) { emptyList() }
             runOnUiThread {
@@ -453,6 +487,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
         super.onDestroy()
         searchToken++
         doc.release()
+        if (::thumbs.isInitialized) thumbs.release()
         engine.close()
     }
 
