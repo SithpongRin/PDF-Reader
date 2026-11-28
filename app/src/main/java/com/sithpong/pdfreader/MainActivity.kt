@@ -98,6 +98,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         updateUi.onDestroy()
+        scanController.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

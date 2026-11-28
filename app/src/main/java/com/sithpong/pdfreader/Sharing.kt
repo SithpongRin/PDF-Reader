@@ -1,6 +1,7 @@
 package com.sithpong.pdfreader
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -23,6 +24,8 @@ object Sharing {
         val send = Intent(Intent.ACTION_SEND).apply {
             type = mime(kind)
             putExtra(Intent.EXTRA_STREAM, shareUri)
+            // ClipData makes the read permission pass through the chooser on every phone.
+            clipData = ClipData.newRawUri(null, shareUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         activity.startActivity(Intent.createChooser(send, activity.getString(R.string.share)))

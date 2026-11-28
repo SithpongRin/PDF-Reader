@@ -47,6 +47,7 @@ class ScanController(
             .build()
         GmsDocumentScanning.getClient(options).getStartScanIntent(activity)
             .addOnSuccessListener { sender ->
+                if (!alive) return@addOnSuccessListener
                 try {
                     activity.startIntentSenderForResult(sender, REQ_SCAN, null, 0, 0, 0)
                 } catch (e: Exception) {
@@ -56,7 +57,17 @@ class ScanController(
             .addOnFailureListener { scannerUnavailable() }
     }
 
+    private val alive get() = !activity.isFinishing && !activity.isDestroyed
+    private var progressDialog: AlertDialog? = null
+
+    /** Call from Activity.onDestroy(). */
+    fun onDestroy() {
+        try { progressDialog?.dismiss() } catch (_: Exception) {}
+        progressDialog = null
+    }
+
     private fun scannerUnavailable() {
+        if (!alive) return
         AlertDialog.Builder(activity)
             .setTitle(R.string.scan_camera)
             .setMessage(R.string.scanner_unavailable)
@@ -70,6 +81,7 @@ class ScanController(
     private fun pickImages() {
         val intent = if (Build.VERSION.SDK_INT >= 33) {
             Intent(MediaStore.ACTION_PICK_IMAGES)
+                .setType("image/*") // photos only, no videos
                 .putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, minOf(MAX_PAGES, MediaStore.getPickImagesMaxLimit()))
         } else {
             Intent(Intent.ACTION_GET_CONTENT).apply {
@@ -151,6 +163,7 @@ class ScanController(
             addView(label)
         }
         val dialog = AlertDialog.Builder(activity).setTitle(R.string.saving_pdf).setView(box).setCancelable(false).show()
+        progressDialog = dialog
         thread(name = "save-pdf") {
             var pages = 0
             val result = runCatching {
@@ -165,8 +178,9 @@ class ScanController(
                 }
             }
             activity.runOnUiThread {
-                if (activity.isDestroyed) return@runOnUiThread
+                if (progressDialog === dialog) progressDialog = null
                 try { dialog.dismiss() } catch (_: Exception) {}
+                if (!alive) return@runOnUiThread
                 result.onSuccess { uri ->
                     Toast.makeText(activity, activity.getString(R.string.saved_to, ScanSaver.FOLDER), Toast.LENGTH_SHORT).show()
                     onSaved(uri, ScanSaver.fileName(name), pages)

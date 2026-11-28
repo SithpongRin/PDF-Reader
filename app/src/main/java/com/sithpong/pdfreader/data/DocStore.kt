@@ -3,7 +3,6 @@ package com.sithpong.pdfreader.data
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
 import java.io.File
 import java.security.MessageDigest
 
@@ -36,25 +35,44 @@ object DocStore {
     }
 
     /** Blocking. Copies [uri] into app storage (reusing an identical earlier copy) and returns the file. */
+    /**
+     * Copies to a unique temp file while hashing the bytes, then keeps it as "<content hash>.<ext>".
+     * The same file opened twice reuses one copy; different files can never collide.
+     */
+    @Suppress("UNUSED_PARAMETER")
     fun import(context: Context, uri: Uri, displayName: String?, ext: String = "pdf"): File {
-        val size = querySize(context, uri)
-        val key = sha1("${displayName ?: uri}|$size").take(20)
-        val out = File(dir(context), "$key.$ext")
-        if (out.exists() && size > 0 && out.length() == size) return out
-        val tmp = File(dir(context), "$key.tmp")
+        val dir = dir(context)
+        val tmp = File.createTempFile("import-", ".tmp", dir)
         try {
+            val digest = MessageDigest.getInstance("SHA-256")
             val input = context.contentResolver.openInputStream(uri)
                 ?: throw IllegalStateException("Cannot read $uri")
-            input.use { inp -> tmp.outputStream().use { inp.copyTo(it, 256 * 1024) } }
-            if (!tmp.renameTo(out)) {
-                tmp.copyTo(out, overwrite = true)
+            input.use { inp ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n < 0) break
+                        digest.update(buf, 0, n)
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            val hash = digest.digest().joinToString("") { "%02x".format(it) }.take(32)
+            val target = File(dir, "$hash.$ext")
+            if (target.exists() && target.length() == tmp.length()) {
+                tmp.delete()
+                return target
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
                 tmp.delete()
             }
-        } catch (e: Exception) {
+            return target
+        } catch (e: Throwable) {
             tmp.delete()
             throw e
         }
-        return out
     }
 
     fun isPrivateCopy(context: Context, uri: String): Boolean {
@@ -65,19 +83,11 @@ object DocStore {
     /** Delete private copies that nothing refers to any more. */
     fun cleanUp(context: Context, stillUsed: Set<String>) {
         val used = stillUsed.mapNotNull { Uri.parse(it).takeIf { u -> u.scheme == "file" }?.path }.toSet()
+        val hourAgo = System.currentTimeMillis() - 60 * 60 * 1000L
         dir(context).listFiles()?.forEach { f ->
-            if (!f.name.endsWith(".tmp") && f.path !in used) f.delete()
+            val isTemp = f.name.endsWith(".tmp")
+            // Temp files of an import in progress are young; old ones are leftovers from a crash.
+            if (if (isTemp) f.lastModified() < hourAgo else f.path !in used) f.delete()
         }
     }
-
-    private fun querySize(context: Context, uri: Uri): Long = try {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
-            if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L
-        } ?: -1L
-    } catch (_: Exception) {
-        -1L
-    }
-
-    private fun sha1(s: String): String =
-        MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 }

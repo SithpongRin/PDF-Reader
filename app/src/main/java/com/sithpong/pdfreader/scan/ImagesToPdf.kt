@@ -51,7 +51,10 @@ object ImagesToPdf {
                 val w = info.size.width
                 val h = info.size.height
                 val scale = MAX_SIDE.toFloat() / max(w, h)
-                if (scale < 1f) decoder.setTargetSize((w * scale).roundToInt(), (h * scale).roundToInt())
+                if (scale < 1f) {
+                    // coerceAtLeast(1): very long panoramas must not round a side to 0 px.
+                    decoder.setTargetSize((w * scale).roundToInt().coerceAtLeast(1), (h * scale).roundToInt().coerceAtLeast(1))
+                }
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             } // ImageDecoder applies the EXIF rotation itself.
         } else {
@@ -72,14 +75,17 @@ object ImagesToPdf {
         while (max(bounds.outWidth, bounds.outHeight) / sample > MAX_SIDE * 2) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         var bmp = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
-        val rotation = cr.openInputStream(uri)?.use {
-            when (ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                else -> 0f
+        // A broken EXIF header must not drop the image: just don't rotate it.
+        val rotation = runCatching {
+            cr.openInputStream(uri)?.use {
+                when (ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
             }
-        } ?: 0f
+        }.getOrNull() ?: 0f
         val scale = minOf(1f, MAX_SIDE.toFloat() / max(bmp.width, bmp.height))
         if (rotation != 0f || scale < 1f) {
             val m = Matrix().apply { postScale(scale, scale); postRotate(rotation) }

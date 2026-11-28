@@ -75,4 +75,6 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     // Camera document scanner (multi-page, auto crop) from Google Play services.
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

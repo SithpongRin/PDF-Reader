@@ -57,6 +57,21 @@ object OfficeHtml {
         return parts.joinToString("/")
     }
 
+    /** Reads at most [limit] bytes; returns null if the stream is longer. */
+    fun readCapped(input: java.io.InputStream, limit: Long): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > limit) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     fun imageMime(path: String): String? = when (path.substringAfterLast('.').lowercase()) {
         "png" -> "image/png"
         "jpg", "jpeg" -> "image/jpeg"

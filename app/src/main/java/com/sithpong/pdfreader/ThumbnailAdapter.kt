@@ -39,6 +39,7 @@ class ThumbnailAdapter(
     @Volatile private var wantedFirst = 0
     @Volatile private var wantedLast = -1
     private var userScrolling = false
+    private var released = false
 
     var pageCount = 0
         private set
@@ -85,10 +86,14 @@ class ThumbnailAdapter(
         current = page
         notifyItemChanged(old)
         notifyItemChanged(page)
-        if (!userScrolling && strip.width > 0) {
-            val itemW = strip.resources.displayMetrics.density * 60
-            layoutManager.scrollToPositionWithOffset(page, ((strip.width - itemW) / 2).roundToInt())
-        }
+        if (userScrolling) return
+        if (strip.width > 0) centerOn(page)
+        else strip.post { if (!released && current == page) centerOn(page) } // not laid out yet
+    }
+
+    private fun centerOn(page: Int) {
+        val itemW = strip.resources.displayMetrics.density * 60
+        layoutManager.scrollToPositionWithOffset(page, ((strip.width - itemW) / 2).roundToInt())
     }
 
     private fun updateWanted() {
@@ -115,11 +120,14 @@ class ThumbnailAdapter(
     }
 
     private fun request(page: Int) {
-        if (!pending.add(page)) return
+        if (released || !pending.add(page)) return
         updateWanted()
         val widths = engine.pageWidths
         val heights = engine.pageHeights
-        if (page >= widths.size) return
+        if (page >= widths.size) {
+            pending.remove(page)
+            return
+        }
         val w = thumbWidthPx
         val h = (w * heights[page] / widths[page]).roundToInt().coerceIn(1, w * 3)
         engine.submit(PdfEngine.Priority.THUMB) {
@@ -136,7 +144,7 @@ class ThumbnailAdapter(
             val bmp = try { engine.renderPage(page, w, h) } catch (_: Throwable) { null }
             strip.post {
                 pending.remove(page)
-                if (bmp != null) {
+                if (bmp != null && !released) {
                     cache.put(page, bmp)
                     notifyItemChanged(page)
                 }
@@ -145,6 +153,7 @@ class ThumbnailAdapter(
     }
 
     fun release() {
+        released = true
         cache.evictAll()
     }
 }

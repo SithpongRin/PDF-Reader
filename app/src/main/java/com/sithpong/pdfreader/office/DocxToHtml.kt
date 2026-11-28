@@ -43,8 +43,10 @@ object DocxToHtml {
 
     private class Converter(val zip: ZipFile, val rels: Map<String, String>, val out: StringBuilder) {
         private val paras = ArrayDeque<Para>()
-        private var run = Run()
-        private var inRun = false
+        // Runs can nest (a text box inside a run contains its own runs), so keep a stack.
+        private val runs = ArrayDeque<Run>()
+        private val run: Run get() = runs.last()
+        private val inRun: Boolean get() = runs.isNotEmpty()
         private var inPPr = false
         private var inRPr = false
         private var inText = false
@@ -59,10 +61,12 @@ object DocxToHtml {
             p.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
             p.setInput(input, "UTF-8")
             var skipDepth = -1
+            var events = 0
             while (true) {
                 val ev = p.next()
                 if (ev == XmlPullParser.END_DOCUMENT) break
-                if (out.length > MAX_HTML) return true
+                // Size limit counts text still waiting in open paragraphs too (checked now and then).
+                if (++events % 256 == 0 && out.length + paras.sumOf { it.html.length } > MAX_HTML) return true
                 if (skipDepth >= 0) {
                     if (ev == XmlPullParser.END_TAG && p.depth == skipDepth) skipDepth = -1
                     continue
@@ -91,9 +95,7 @@ object DocxToHtml {
                             else -> ""
                         }
                         "w:numPr" -> if (inPPr) paras.lastOrNull()?.list = true
-                        "w:r" -> {
-                            run = Run(); inRun = true
-                        }
+                        "w:r" -> runs.addLast(Run())
                         "w:rPr" -> inRPr = true
                         "w:b" -> if (inRun && inRPr) run.bold = p.on()
                         "w:i" -> if (inRun && inRPr) run.italic = p.on()
@@ -101,7 +103,8 @@ object DocxToHtml {
                         "w:strike", "w:dstrike" -> if (inRun && inRPr) run.strike = p.on()
                         "w:color" -> if (inRun && inRPr) run.color = p.attr("w:val")?.takeIf { it.matches(HEX) } ?: ""
                         "w:sz" -> if (inRun && inRPr) run.sizePt = (p.attr("w:val")?.toFloatOrNull() ?: 0f) / 2f
-                        "w:highlight" -> if (inRun && inRPr) run.highlight = p.attr("w:val")?.takeIf { it != "none" } ?: ""
+                        // Only known OOXML highlight names, mapped to fixed colours (no raw text in CSS).
+                        "w:highlight" -> if (inRun && inRPr) run.highlight = HIGHLIGHTS[p.attr("w:val")] ?: ""
                         "w:vertAlign" -> if (inRun && inRPr) run.vert = p.attr("w:val") ?: ""
                         "w:t" -> inText = true
                         "w:tab" -> if (inRun) para()?.append("&emsp;")
@@ -114,7 +117,7 @@ object DocxToHtml {
                         "w:t" -> inText = false
                         "w:rPr" -> inRPr = false
                         "w:pPr" -> inPPr = false
-                        "w:r" -> inRun = false
+                        "w:r" -> runs.removeLastOrNull()
                         "w:p" -> closeParagraph()
                         "w:tc" -> {
                             cellStart.removeLastOrNull()
@@ -176,8 +179,10 @@ object DocxToHtml {
             val path = OfficeHtml.resolve("word/", target)
             val entry = zip.getEntry(path) ?: return
             val mime = OfficeHtml.imageMime(path) ?: return
-            if (imageBytes + entry.size > MAX_IMAGE_BYTES) return
-            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+            val budget = MAX_IMAGE_BYTES - imageBytes
+            if (budget <= 0 || entry.size > budget) return
+            // entry.size can be -1 or wrong: read with a hard cap instead of trusting it.
+            val bytes = zip.getInputStream(entry).use { OfficeHtml.readCapped(it, budget) } ?: return
             imageBytes += bytes.size
             val data = Base64.encodeToString(bytes, Base64.NO_WRAP)
             (para() ?: sink()).append("<img src=\"data:$mime;base64,$data\">")
@@ -190,6 +195,15 @@ object DocxToHtml {
 
         companion object {
             val HEX = Regex("[0-9A-Fa-f]{6}")
+
+            /** OOXML ST_HighlightColor -> CSS colour. */
+            val HIGHLIGHTS = mapOf(
+                "yellow" to "#ffff00", "green" to "#00ff00", "cyan" to "#00ffff", "magenta" to "#ff00ff",
+                "blue" to "#0000ff", "red" to "#ff0000", "darkBlue" to "#000080", "darkCyan" to "#008080",
+                "darkGreen" to "#008000", "darkMagenta" to "#800080", "darkRed" to "#800000",
+                "darkYellow" to "#808000", "darkGray" to "#808080", "lightGray" to "#c0c0c0", "black" to "#000000",
+                "white" to "#ffffff",
+            )
         }
     }
 

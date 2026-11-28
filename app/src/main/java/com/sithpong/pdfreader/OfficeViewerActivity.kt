@@ -7,7 +7,10 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.IntentCompat
@@ -106,17 +109,26 @@ class OfficeViewerActivity : Activity() {
             textZoom = 100
         }
         web.setBackgroundColor(0)
+        // Allow only jumps inside the page (sheet links "#s1"); block any other navigation.
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url.toString()
+                return !(url.startsWith("about:blank#") || url.startsWith("data:") && url.contains('#'))
+            }
+        }
     }
 
     /** Blocking: unzip and convert. Content Uris are copied to a temp file first (ZipFile needs a file). */
     private fun convert(u: Uri, kind: DocKind): OfficeHtml.Result {
         var temp: File? = null
-        val file = if (u.scheme == "file") File(u.path!!) else {
-            temp = File.createTempFile("office-", ".zip", cacheDir)
-            contentResolver.openInputStream(u)!!.use { input -> temp.outputStream().use { input.copyTo(it) } }
-            temp
-        }
         try {
+            val file = if (u.scheme == "file") File(u.path!!) else {
+                val t = File.createTempFile("office-", ".zip", cacheDir)
+                temp = t
+                val input = contentResolver.openInputStream(u) ?: throw java.io.IOException("Cannot read file")
+                input.use { inp -> t.outputStream().use { inp.copyTo(it) } }
+                t
+            }
             return ZipFile(file).use { zip ->
                 if (kind == DocKind.EXCEL) XlsxToHtml.convert(zip) else DocxToHtml.convert(zip)
             }
@@ -157,6 +169,7 @@ class OfficeViewerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        (web.parent as? ViewGroup)?.removeView(web)
         web.destroy()
         super.onDestroy()
     }

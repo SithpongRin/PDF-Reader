@@ -26,7 +26,7 @@ object ScanSaver {
     /** File name safe for every file system, always ending in .pdf. */
     fun fileName(name: String): String {
         val clean = name.trim().replace(Regex("""[\\/:*?"<>|\u0000-\u001F]"""), "_").take(100).ifBlank { defaultName("Scan") }
-        return if (clean.endsWith(".pdf", ignoreCase = true)) clean else "$clean.pdf"
+        return if (clean.endsWith(".pdf", ignoreCase = true)) clean.dropLast(4) + ".pdf" else "$clean.pdf"
     }
 
     /**
@@ -52,7 +52,7 @@ object ScanSaver {
         try {
             cr.openOutputStream(uri)!!.use(write)
             cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             cr.delete(uri, null, null)
             throw e
         }
@@ -63,10 +63,10 @@ object ScanSaver {
         val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, FOLDER).apply { mkdirs() }
         var file = File(dir, display)
         var n = 1
-        while (file.exists()) file = File(dir, display.removeSuffix(".pdf") + " (${n++}).pdf")
+        while (file.exists()) file = File(dir, display.dropLast(4) + " (${n++}).pdf")
         try {
             file.outputStream().use(write)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             file.delete()
             throw e
         }

@@ -4,6 +4,7 @@ import org.xmlpull.v1.XmlPullParser
 import java.math.BigDecimal
 import java.math.MathContext
 import java.util.Calendar
+import java.util.Locale
 import java.util.TimeZone
 import java.util.zip.ZipFile
 
@@ -15,6 +16,7 @@ object XlsxToHtml {
 
     private const val MAX_ROWS = 3000
     private const val MAX_COLS = 80
+    private const val MAX_HTML = 8_000_000
 
     private class Sheet(val name: String, val path: String)
     private class Merge(val r1: Int, val c1: Int, val r2: Int, val c2: Int)
@@ -32,6 +34,11 @@ object XlsxToHtml {
             body.append("</div>")
         }
         sheets.forEachIndexed { i, sheet ->
+            // Keep the whole page small enough for the web view (many big sheets).
+            if (body.length > MAX_HTML) {
+                truncated = true
+                return@forEachIndexed
+            }
             body.append("<h3 id=\"s$i\">${OfficeHtml.escape(sheet.name)}</h3>")
             val entry = zip.getEntry(sheet.path)
             if (entry == null) {
@@ -139,13 +146,14 @@ object XlsxToHtml {
         var style = 0
         val value = StringBuilder()
         var inValue = false
-        var nextRow = 0
+        var nextRow = -1
         var nextCol = 0
         while (p.next() != XmlPullParser.END_DOCUMENT) {
             when (p.eventType) {
                 XmlPullParser.START_TAG -> when (local(p.name)) {
                     "row" -> {
-                        nextRow = (p.getAttributeValue(null, "r")?.toIntOrNull() ?: (nextRow + 1)) - 1
+                        // "r" is optional: without it the row is simply the next one.
+                        nextRow = p.getAttributeValue(null, "r")?.toIntOrNull()?.minus(1) ?: (nextRow + 1)
                         nextCol = 0
                     }
                     "c" -> {
@@ -161,9 +169,11 @@ object XlsxToHtml {
                 XmlPullParser.END_TAG -> when (local(p.name)) {
                     "v", "t" -> inValue = false
                     "c" -> {
-                        val (r, c) = if (ref.isNotEmpty()) parseRef(ref) else nextRow to nextCol
+                        val (r, c) = if (ref.isNotEmpty()) parseRef(ref) else nextRow.coerceAtLeast(0) to nextCol
                         nextRow = r; nextCol = c + 1
-                        if (r >= MAX_ROWS || c >= MAX_COLS) {
+                        if (r < 0 || c < 0) {
+                            // malformed reference: ignore the cell
+                        } else if (r >= MAX_ROWS || c >= MAX_COLS) {
                             truncated = true
                         } else {
                             val text = format(type, value.toString(), style, strings, dateStyles)
@@ -251,6 +261,11 @@ object XlsxToHtml {
 
     /** Excel serial date (days since 1899-12-30) -> yyyy-MM-dd [HH:mm]. */
     private fun excelDate(serial: Double): String {
+        if (serial in 0.0..0.99999) {
+            // Time only (e.g. 0.5 = 12:00).
+            val minutes = Math.round(serial * 24 * 60).toInt()
+            return "%02d:%02d".format(Locale.US, minutes / 60 % 24, minutes % 60)
+        }
         val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
         cal.clear()
         cal.set(1899, Calendar.DECEMBER, 30)
@@ -258,8 +273,9 @@ object XlsxToHtml {
         cal.add(Calendar.DAY_OF_MONTH, days.toInt())
         val minutes = Math.round((serial - days) * 24 * 60).toInt()
         cal.add(Calendar.MINUTE, minutes)
-        val date = "%04d-%02d-%02d".format(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH))
-        return if (minutes > 0) date + " %02d:%02d".format(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE)) else date
+        // Locale.US: always ASCII digits, whatever the phone language.
+        val date = "%04d-%02d-%02d".format(Locale.US, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH))
+        return if (minutes > 0) date + " %02d:%02d".format(Locale.US, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE)) else date
     }
 
     private fun isNumeric(s: String) = s.isNotEmpty() && s.all { it.isDigit() || it == '.' || it == '-' || it == 'E' }
