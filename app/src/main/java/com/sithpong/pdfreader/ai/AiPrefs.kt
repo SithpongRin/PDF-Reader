@@ -35,10 +35,20 @@ class AiPrefs(context: Context) {
         }
 
     /** Short label for the current model, e.g. "Gemini 2.5 Flash". */
-    fun modelLabel(): String {
-        val name = model ?: return "Choose model"
-        return models.firstOrNull { it.name == name }?.displayName?.takeIf { it.isNotBlank() }
-            ?: name.removePrefix("models/")
+    fun modelLabel(): String = model?.let { label(it) } ?: "Choose model"
+
+    fun label(name: String): String =
+        models.firstOrNull { it.name == name }?.displayName?.takeIf { it.isNotBlank() } ?: name.removePrefix("models/")
+
+    /** Models the API said don't exist / aren't allowed for this key: hidden from now on. */
+    var unavailable: Set<String>
+        get() = prefs.getStringSet("unavailable_models", emptySet()) ?: emptySet()
+        set(v) = prefs.edit().putStringSet("unavailable_models", v).apply()
+
+    fun markUnavailable(name: String) {
+        unavailable = unavailable + name
+        models = models.filter { it.name != name }
+        if (model == name) model = models.firstOrNull()?.name
     }
 
     // ---------------- uploaded file cache (Gemini keeps files for 48 h) ----------------

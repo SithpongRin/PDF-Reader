@@ -68,6 +68,7 @@ class AiActivity : Activity() {
 
         list.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
         list.adapter = adapter
+        adapter.modelLabel = { prefs.label(it) }
         list.itemAnimator = null
 
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.root)) { v, insets ->
@@ -109,6 +110,9 @@ class AiActivity : Activity() {
     /** Show "add key" or the quick actions, and the current model. */
     private fun refreshState() {
         val hasKey = SecretStore.has(this)
+        // Lists saved by older versions had every model: keep only the best three.
+        if (prefs.models.size > 3) prefs.models = GeminiClient.curate(prefs.models, prefs.unavailable)
+        if (hasKey && prefs.models.isNotEmpty() && prefs.models.none { it.name == prefs.model }) prefs.model = null
         if (hasKey && prefs.model == null) {
             AiSettingsActivity.defaultModel(prefs.models)?.let { prefs.model = it.name }
         }
@@ -165,16 +169,40 @@ class AiActivity : Activity() {
                     try {
                         val uri = ensureUploaded(client)
                         main.post { if (!isDestroyed) { answer.progress = getString(R.string.thinking); update(answer) } }
-                        client.streamChat(model, systemPrompt(), contents(turns, uri), { cancelled.get() }) { piece ->
-                            synchronized(text) { text.append(piece) }
-                            if (pending.compareAndSet(false, true)) {
-                                main.postDelayed({
-                                    pending.set(false)
-                                    if (!isDestroyed) {
-                                        answer.text = synchronized(text) { text.toString() }
-                                        update(answer)
+                        // Chosen model first; if it is out of quota, busy or not available, the
+                        // others take over automatically (Pro is never used as a fallback: tiny free quota).
+                        val chain = listOf(model) + prefs.models.map { it.name }
+                            .filter { it != model && GeminiClient.roleOf(it) != GeminiClient.Role.PRO }
+                        for ((i, m) in chain.withIndex()) {
+                            try {
+                                client.streamChat(m, systemPrompt(), contents(turns, uri), { cancelled.get() }) { piece ->
+                                    synchronized(text) { text.append(piece) }
+                                    if (pending.compareAndSet(false, true)) {
+                                        main.postDelayed({
+                                            pending.set(false)
+                                            if (!isDestroyed) {
+                                                answer.text = synchronized(text) { text.toString() }
+                                                update(answer)
+                                            }
+                                        }, 60)
                                     }
-                                }, 60)
+                                }
+                                answer.model = m
+                                break
+                            } catch (e: GeminiClient.ApiException) {
+                                val missing = e.code == 404 && e.message?.contains("file", true) != true
+                                if (missing) prefs.markUnavailable(m)
+                                val switchable = (e.code == 429 || e.code == 503 || missing) &&
+                                    synchronized(text) { text.isEmpty() } && !cancelled.get()
+                                if (!switchable || i == chain.lastIndex) throw e
+                                val next = prefs.label(chain[i + 1])
+                                main.post {
+                                    if (!isDestroyed) {
+                                        answer.progress = getString(R.string.switching_model, next)
+                                        update(answer)
+                                        refreshState()
+                                    }
+                                }
                             }
                         }
                         break
@@ -358,7 +386,7 @@ class AiActivity : Activity() {
             fetchingModels = true
             modelLabel.text = getString(R.string.key_checking)
             thread(name = "gemini-models") {
-                val r = runCatching { GeminiClient(key).listModels() }
+                val r = runCatching { GeminiClient.curate(GeminiClient(key).listModels(), prefs.unavailable) }
                 runOnUiThread {
                     fetchingModels = false
                     if (isDestroyed || isFinishing) return@runOnUiThread
@@ -380,13 +408,24 @@ class AiActivity : Activity() {
         val current = models.indexOfFirst { it.name == prefs.model }
         AlertDialog.Builder(this)
             .setTitle(R.string.choose_model)
-            .setSingleChoiceItems(models.map { it.displayName }.toTypedArray(), current) { d, which ->
+            .setSingleChoiceItems(models.map { modelChoice(it) }.toTypedArray(), current) { d, which ->
                 prefs.model = models[which].name
                 refreshState()
                 d.dismiss()
             }
             .setNeutralButton(R.string.ai_settings) { _, _ -> AiSettingsActivity.open(this) }
             .show()
+    }
+
+    /** "Gemini 3.8 Flash" + a small grey line saying what it is good for. */
+    private fun modelChoice(m: GeminiClient.Model): CharSequence {
+        val note = GeminiClient.roleOf(m.name)?.note ?: return m.displayName
+        val s = android.text.SpannableStringBuilder(m.displayName).append('\n')
+        val start = s.length
+        s.append(note)
+        s.setSpan(android.text.style.RelativeSizeSpan(0.82f), start, s.length, 0)
+        s.setSpan(android.text.style.ForegroundColorSpan(getColor(R.color.text_secondary)), start, s.length, 0)
+        return s
     }
 
     override fun onDestroy() {

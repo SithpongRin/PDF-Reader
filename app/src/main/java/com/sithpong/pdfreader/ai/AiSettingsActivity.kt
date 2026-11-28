@@ -108,7 +108,8 @@ class AiSettingsActivity : Activity() {
         modelsLoading.visibility = View.VISIBLE
         if (showStatus) status(getString(R.string.key_checking), ok = false)
         thread(name = "gemini-models") {
-            val result = runCatching { GeminiClient(key).listModels() }
+            // Only the best three (Flash, Flash-Lite, Pro); models that failed before stay hidden.
+            val result = runCatching { GeminiClient.curate(GeminiClient(key).listModels(), prefs.unavailable) }
             runOnUiThread {
                 if (isDestroyed || token != loadToken) return@runOnUiThread
                 modelsLoading.visibility = View.GONE
@@ -140,7 +141,7 @@ class AiSettingsActivity : Activity() {
         for (m in models) {
             val row = inflater.inflate(R.layout.item_model, modelList, false)
             row.findViewById<TextView>(R.id.modelName).text = m.displayName
-            row.findViewById<TextView>(R.id.modelId).text = m.name.removePrefix("models/")
+            row.findViewById<TextView>(R.id.modelId).text = GeminiClient.roleOf(m.name)?.note ?: m.name.removePrefix("models/")
             row.findViewById<ImageView>(R.id.modelCheck).visibility =
                 if (m.name == prefs.model) View.VISIBLE else View.INVISIBLE
             row.setOnClickListener {
@@ -175,10 +176,9 @@ class AiSettingsActivity : Activity() {
 
     companion object {
         /** Prefer a fast, capable default: the newest "flash" model that is not "lite"/preview. */
+        /** Flash is the best default: fast, accurate and a fair free quota. */
         fun defaultModel(models: List<GeminiClient.Model>): GeminiClient.Model? =
-            models.firstOrNull { it.name.contains("flash") && !it.name.contains("lite") && !it.name.contains("preview") && !it.name.contains("exp") }
-                ?: models.firstOrNull { it.name.contains("flash") }
-                ?: models.firstOrNull()
+            models.firstOrNull { GeminiClient.roleOf(it.name) == GeminiClient.Role.FLASH } ?: models.firstOrNull()
 
         fun open(activity: Activity) {
             activity.startActivity(Intent(activity, AiSettingsActivity::class.java))

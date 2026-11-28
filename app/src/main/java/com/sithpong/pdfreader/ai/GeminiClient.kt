@@ -20,6 +20,13 @@ class GeminiClient(private val apiKey: String) {
 
     data class Model(val name: String, val displayName: String, val description: String)
 
+    /** The three kinds of model offered to the user. */
+    enum class Role(val note: String) {
+        FLASH("Fast and accurate · recommended"),
+        LITE("Fastest · most free quota"),
+        PRO("Most accurate · small free quota"),
+    }
+
     /** An error from the API, with a message the user can understand. */
     class ApiException(val code: Int, val status: String, message: String) : IOException(message)
 
@@ -282,6 +289,29 @@ class GeminiClient(private val apiKey: String) {
         private const val UPLOAD = "https://generativelanguage.googleapis.com/upload/v1beta"
         private val BLOCK_REASONS = setOf("SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII", "OTHER")
         private val EXCLUDE = listOf("embedding", "aqa", "tts", "image-generation", "-image", "imagen", "live", "audio", "robotics")
+
+        fun roleOf(name: String): Role? = when {
+            name.contains("flash-lite") -> Role.LITE
+            name.contains("flash") -> Role.FLASH
+            name.contains("pro") -> Role.PRO
+            else -> null
+        }
+
+        /**
+         * From everything the API lists, keep only the newest Flash, Flash-Lite and Pro.
+         * Stable models are preferred: preview/experimental ones are often not available on
+         * free keys. Order: Flash, Flash-Lite, Pro.
+         */
+        fun curate(all: List<Model>, unavailable: Set<String> = emptySet()): List<Model> {
+            val usable = all.filter { it.name !in unavailable && roleOf(it.name) != null && versionOf(it.name) >= 2.0 }
+            fun unstable(n: String) = n.contains("preview") || n.contains("exp") || n.contains("latest")
+            return Role.entries.mapNotNull { role ->
+                val family = usable.filter { roleOf(it.name) == role }
+                val pool = family.filter { !unstable(it.name) }.ifEmpty { family }
+                // Newest version; among equals the plain name (no "-001" style suffix).
+                pool.sortedWith(compareByDescending<Model> { versionOf(it.name) }.thenBy { it.name.length }).firstOrNull()
+            }
+        }
 
         /**
          * Low-thinking settings per model family: Gemini 3+ uses a thinking level, 2.5 a token

@@ -29,7 +29,11 @@ class ChatAdapter(
         var done = false
         var retryShown = ""
         var retryPrompt = ""
+        @Volatile var model: String? = null // model that actually answered
     }
+
+    /** Turns "models/gemini-3.8-flash" into a label for the answer header. */
+    var modelLabel: (String) -> String = { it.removePrefix("models/") }
 
     val messages = ArrayList<Message>()
 
@@ -42,6 +46,7 @@ class ChatAdapter(
 
     class AiHolder(v: View) : RecyclerView.ViewHolder(v) {
         val progressText: TextView = v.findViewById(R.id.progressText)
+        val label: TextView = v.findViewById(R.id.aiLabel)
         val text: TextView = v.findViewById(R.id.text)
         val errorBox: View = v.findViewById(R.id.errorBox)
         val error: TextView = v.findViewById(R.id.error)
@@ -92,6 +97,7 @@ class ChatAdapter(
         val h = holder as AiHolder
         val ctx = h.itemView.context
 
+        h.label.text = m.model?.let { modelLabel(it) } ?: "Gemini"
         val waiting = m.progress != null && m.text.isEmpty() && m.error == null
         h.progressText.visibility = if (waiting) View.VISIBLE else View.GONE
         h.progressText.text = m.progress ?: ""

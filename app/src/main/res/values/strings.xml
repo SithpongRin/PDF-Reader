@@ -67,6 +67,7 @@
     <string name="copied">Copied</string>
     <string name="choose_model">Choose model</string>
     <string name="retry">Retry</string>
+    <string name="switching_model">Quota reached · trying %1$s…</string>
     <string name="change_model">Change model</string>
     <string name="ai_pdf_only">AI works with PDF files.</string>
     <string name="scan">Scan</string>

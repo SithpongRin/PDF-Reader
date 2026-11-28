@@ -22,6 +22,7 @@
             android:src="@drawable/ic_sparkle" />
 
         <TextView
+            android:id="@+id/aiLabel"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="6dp"
