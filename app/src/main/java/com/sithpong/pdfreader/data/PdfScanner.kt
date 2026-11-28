@@ -9,10 +9,17 @@ import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
 
-/** Finds every PDF on the phone using the system media index (fast, no folder walking). */
+/** Finds every PDF, Word and Excel file on the phone using the system media index (fast, no folder walking). */
 object PdfScanner {
 
-    data class PdfFile(val uri: String, val name: String, val folder: String, val size: Long, val modified: Long)
+    data class PdfFile(
+        val uri: String,
+        val name: String,
+        val folder: String,
+        val size: Long,
+        val modified: Long,
+        val kind: DocKind,
+    )
 
     fun hasAccess(context: Context): Boolean =
         if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
@@ -30,9 +37,13 @@ object PdfScanner {
             MediaStore.Files.FileColumns.SIZE,
             MediaStore.Files.FileColumns.DATE_MODIFIED,
         )
+        val mimes = listOf("application/pdf", DocKind.MIME_DOCX, DocKind.MIME_XLSX)
+        val exts = listOf("%.pdf", "%.docx", "%.xlsx")
+        val mimeCol = MediaStore.Files.FileColumns.MIME_TYPE
         @Suppress("DEPRECATION")
-        val selection = "${MediaStore.Files.FileColumns.MIME_TYPE} = ? OR ${MediaStore.Files.FileColumns.DATA} LIKE ?"
-        val args = arrayOf("application/pdf", "%.pdf")
+        val dataCol = MediaStore.Files.FileColumns.DATA
+        val selection = (mimes.map { "$mimeCol = ?" } + exts.map { "$dataCol LIKE ?" }).joinToString(" OR ")
+        val args = (mimes + exts).toTypedArray()
         context.contentResolver.query(
             collection, projection, selection, args,
             "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC",
@@ -43,6 +54,8 @@ object PdfScanner {
                 val file = File(path)
                 if (!file.exists() || file.isDirectory) continue
                 val name = c.getString(1) ?: file.name
+                val kind = DocKind.fromName(file.name) ?: continue
+                if (kind == DocKind.OLD_OFFICE) continue
                 result.add(
                     PdfFile(
                         uri = Uri.fromFile(file).toString(),
@@ -50,6 +63,7 @@ object PdfScanner {
                         folder = file.parentFile?.name ?: "",
                         size = c.getLong(2),
                         modified = c.getLong(3) * 1000,
+                        kind = kind,
                     )
                 )
             }

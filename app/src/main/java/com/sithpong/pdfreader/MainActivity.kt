@@ -25,8 +25,10 @@ import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.sithpong.pdfreader.data.DocKind
 import com.sithpong.pdfreader.data.Library
 import com.sithpong.pdfreader.data.PdfScanner
+import com.sithpong.pdfreader.scan.ScanController
 import com.sithpong.pdfreader.update.UpdateUi
 import kotlin.concurrent.thread
 
@@ -46,6 +48,7 @@ class MainActivity : Activity() {
     private var scanning = false
 
     private val adapter = PdfListAdapter(::open, ::onLongPress)
+    private lateinit var scanController: ScanController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,6 +71,12 @@ class MainActivity : Activity() {
         tab = savedInstanceState?.getInt("tab") ?: TAB_RECENT
 
         findViewById<View>(R.id.openButton).setOnClickListener { pickFile() }
+        scanController = ScanController(this) { uri, name, pages ->
+            library.touch(uri.toString(), name, 0, pages)
+            allPdfs = null // rescan so the new file shows up in "All files"
+            Sharing.open(this, uri.toString(), name, DocKind.PDF, 0)
+        }
+        findViewById<View>(R.id.scanButton).setOnClickListener { scanController.showChooser() }
         findViewById<ImageButton>(R.id.menu).setOnClickListener { showMenu(it) }
         grant.setOnClickListener { requestStorageAccess() }
 
@@ -98,7 +107,7 @@ class MainActivity : Activity() {
 
     private fun applyInsets() {
         val content = findViewById<View>(R.id.content)
-        val openButton = findViewById<View>(R.id.openButton)
+        val openButton = findViewById<View>(R.id.fabRow)
         val margin = (20 * resources.displayMetrics.density).toInt()
         val listBottom = list.paddingBottom
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.root)) { _, insets ->
@@ -144,7 +153,10 @@ class MainActivity : Activity() {
         val now = System.currentTimeMillis()
         val time = if (now - it.time < DateUtils.MINUTE_IN_MILLIS) getString(R.string.just_now)
         else DateUtils.getRelativeTimeSpanString(it.time, now, DateUtils.MINUTE_IN_MILLIS)
-        PdfListAdapter.Item("r:" + it.uri, it.name, listOf(pages, time).filter { s -> s.isNotEmpty() }.joinToString(" · "), it.uri, it.page)
+        PdfListAdapter.Item(
+            "r:" + it.uri, it.name, listOf(pages, time).filter { s -> s.isNotEmpty() }.joinToString(" · "),
+            it.uri, it.page, kind = it.kind,
+        )
     }
 
     private fun bookmarkItems() = library.bookmarks().map {
@@ -187,7 +199,7 @@ class MainActivity : Activity() {
             Formatter.formatShortFileSize(this, it.size),
             DateUtils.formatDateTime(this, it.modified, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH),
         ).filter { s -> s.isNotEmpty() }.joinToString(" · ")
-        PdfListAdapter.Item("a:" + it.uri, it.name, info, it.uri, -1)
+        PdfListAdapter.Item("a:" + it.uri, it.name, info, it.uri, -1, kind = it.kind)
     }
 
     private fun requestStorageAccess() {
@@ -210,12 +222,7 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ actions
 
     private fun open(item: PdfListAdapter.Item) {
-        startActivity(
-            Intent(this, ViewerActivity::class.java)
-                .putExtra(ViewerActivity.EXTRA_URI, item.uri)
-                .putExtra(ViewerActivity.EXTRA_NAME, item.title)
-                .putExtra(ViewerActivity.EXTRA_PAGE, item.page)
-        )
+        Sharing.open(this, item.uri, item.title, item.kind, item.page)
     }
 
     private fun onLongPress(item: PdfListAdapter.Item) {
@@ -241,7 +248,8 @@ class MainActivity : Activity() {
     private fun pickFile() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/pdf"
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, DocKind.PICKER_MIMES)
         }
         @Suppress("DEPRECATION")
         startActivityForResult(intent, REQ_PICK)
@@ -250,6 +258,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (scanController.onActivityResult(requestCode, resultCode, data)) return
         if (requestCode != REQ_PICK || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         try {
@@ -257,11 +266,9 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
         }
         val name = queryName(uri)
-        startActivity(
-            Intent(this, ViewerActivity::class.java)
-                .putExtra(ViewerActivity.EXTRA_URI, uri.toString())
-                .putExtra(ViewerActivity.EXTRA_NAME, name)
-        )
+        val kind = DocKind.fromMime(runCatching { contentResolver.getType(uri) }.getOrNull())
+            ?: DocKind.fromName(name) ?: DocKind.PDF
+        Sharing.open(this, uri.toString(), name, kind)
     }
 
     private fun queryName(uri: Uri): String? = try {

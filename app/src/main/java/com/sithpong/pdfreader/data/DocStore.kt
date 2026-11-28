@@ -36,10 +36,10 @@ object DocStore {
     }
 
     /** Blocking. Copies [uri] into app storage (reusing an identical earlier copy) and returns the file. */
-    fun import(context: Context, uri: Uri, displayName: String?): File {
+    fun import(context: Context, uri: Uri, displayName: String?, ext: String = "pdf"): File {
         val size = querySize(context, uri)
         val key = sha1("${displayName ?: uri}|$size").take(20)
-        val out = File(dir(context), "$key.pdf")
+        val out = File(dir(context), "$key.$ext")
         if (out.exists() && size > 0 && out.length() == size) return out
         val tmp = File(dir(context), "$key.tmp")
         try {
@@ -66,7 +66,7 @@ object DocStore {
     fun cleanUp(context: Context, stillUsed: Set<String>) {
         val used = stillUsed.mapNotNull { Uri.parse(it).takeIf { u -> u.scheme == "file" }?.path }.toSet()
         dir(context).listFiles()?.forEach { f ->
-            if (f.name.endsWith(".pdf") && f.path !in used) f.delete()
+            if (!f.name.endsWith(".tmp") && f.path !in used) f.delete()
         }
     }
 

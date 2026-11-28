@@ -8,7 +8,14 @@ import org.json.JSONObject
 /** Recent files, last-read page, bookmarks and settings, stored in SharedPreferences. */
 class Library(context: Context) {
 
-    data class Recent(val uri: String, val name: String, val page: Int, val pageCount: Int, val time: Long)
+    data class Recent(
+        val uri: String,
+        val name: String,
+        val page: Int,
+        val pageCount: Int,
+        val time: Long,
+        val kind: DocKind = DocKind.PDF,
+    )
     data class Bookmark(val uri: String, val name: String, val page: Int)
 
     private val appContext = context.applicationContext
@@ -37,15 +44,18 @@ class Library(context: Context) {
         val arr = JSONArray(prefs.getString("recents", "[]"))
         return (0 until arr.length()).map {
             val o = arr.getJSONObject(it)
-            Recent(o.getString("uri"), o.getString("name"), o.optInt("page"), o.optInt("pages"), o.optLong("time"))
+            Recent(
+                o.getString("uri"), o.getString("name"), o.optInt("page"), o.optInt("pages"), o.optLong("time"),
+                DocKind.fromKey(o.optString("kind", DocKind.PDF.name)),
+            )
         }
     }
 
     fun lastPage(uri: String): Int = recents().firstOrNull { it.uri == uri }?.page ?: 0
 
-    fun touch(uri: String, name: String, page: Int, pageCount: Int) {
+    fun touch(uri: String, name: String, page: Int, pageCount: Int, kind: DocKind = DocKind.PDF) {
         val list = recents().filter { it.uri != uri }.toMutableList()
-        list.add(0, Recent(uri, name, page, pageCount, System.currentTimeMillis()))
+        list.add(0, Recent(uri, name, page, pageCount, System.currentTimeMillis(), kind))
         saveRecents(list.take(MAX_RECENTS))
         if (list.size > MAX_RECENTS) cleanUpCopies()
     }
@@ -70,7 +80,7 @@ class Library(context: Context) {
         list.forEach {
             arr.put(
                 JSONObject().put("uri", it.uri).put("name", it.name).put("page", it.page)
-                    .put("pages", it.pageCount).put("time", it.time)
+                    .put("pages", it.pageCount).put("time", it.time).put("kind", it.kind.name)
             )
         }
         prefs.edit().putString("recents", arr.toString()).apply()

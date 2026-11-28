@@ -372,16 +372,7 @@ class ViewerActivity : Activity(), DocumentView.Listener {
 
     private fun share() {
         val u = uri ?: return
-        if (u.scheme == "file") {
-            Toast.makeText(this, "Open this file from “Open PDF” to share it.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, u)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(send, getString(R.string.share)))
+        Sharing.share(this, u, com.sithpong.pdfreader.data.DocKind.PDF)
     }
 
     // ------------------------------------------------------------------ search

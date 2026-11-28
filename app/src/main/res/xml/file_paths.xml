@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Private copies of documents opened from other apps -->
+    <files-path name="docs" path="docs/" />
+    <!-- Scans saved in the app folder on Android 9 and older -->
+    <external-files-path name="saved" path="." />
+    <!-- Files found by "All files" (needs All files access) -->
+    <external-path name="storage" path="." />
+</paths>
