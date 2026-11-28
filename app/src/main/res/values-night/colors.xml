@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#000000</color>
+    <color name="card">#17171A</color>
+    <color name="text">#F2F2F5</color>
+    <color name="text_secondary">#9A9AA3</color>
+    <color name="accent">#FF5C5F</color>
+    <color name="accent_soft">#3A1B1C</color>
+    <color name="divider">#26262B</color>
+    <color name="viewer_bg">#0E0E10</color>
+    <color name="bar_bg">#F217171A</color>
+    <color name="chip_bg">#26262B</color>
+</resources>
