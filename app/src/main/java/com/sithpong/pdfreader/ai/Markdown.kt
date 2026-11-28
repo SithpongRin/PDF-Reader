@@ -28,6 +28,9 @@ object Markdown {
                 continue
             }
             val start = out.length
+            // Paragraph spans (bullets, margins) must cover the whole line *including* its '\n',
+            // otherwise a selectable TextView throws "PARAGRAPH span must end at paragraph boundary".
+            var paragraph: (() -> Unit)? = null
             when {
                 inCode -> {
                     out.append(line)
@@ -43,29 +46,44 @@ object Markdown {
                 BULLET.matches(line) -> {
                     val depth = line.takeWhile { it == ' ' }.length / 2
                     inline(out, line.trimStart().drop(2), codeBg)
-                    out.setSpan(LeadingMarginSpan.Standard(indent * depth), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(BulletSpan(indent / 2), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    paragraph = {
+                        out.setSpan(LeadingMarginSpan.Standard(indent * depth), start, out.length, Spanned.SPAN_INCLUSIVE_EXCLUSIVE)
+                        out.setSpan(BulletSpan(indent / 2), start, out.length, Spanned.SPAN_INCLUSIVE_EXCLUSIVE)
+                    }
                 }
                 NUMBERED.matches(line) -> {
                     val depth = line.takeWhile { it == ' ' }.length / 2
                     inline(out, line.trimStart(), codeBg)
-                    out.setSpan(LeadingMarginSpan.Standard(indent * depth + indent / 3), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    paragraph = {
+                        out.setSpan(LeadingMarginSpan.Standard(indent * depth + indent / 3), start, out.length, Spanned.SPAN_INCLUSIVE_EXCLUSIVE)
+                    }
                 }
                 line.trim() == "---" || line.trim() == "***" -> out.append("────────")
                 else -> inline(out, line, codeBg)
             }
             if (index < lines.size - 1) out.append('\n')
+            paragraph?.invoke()
         }
-        // Trim trailing blank lines.
+        // Trim trailing blank lines (spans that end there shrink with the text).
         while (out.isNotEmpty() && out[out.length - 1] == '\n') out.delete(out.length - 1, out.length)
         return out
     }
 
-    /** **bold**, *italic* / _italic_, `code`. */
+    /** ***bold italic***, **bold**, *italic* / _italic_, `code`. */
     private fun inline(out: SpannableStringBuilder, text: String, codeBg: Int) {
         var i = 0
         while (i < text.length) {
             when {
+                text.startsWith("***", i) -> {
+                    val end = text.indexOf("***", i + 3)
+                    if (end > i + 3) {
+                        val s = out.length
+                        inline(out, text.substring(i + 3, end), codeBg)
+                        out.setSpan(StyleSpan(Typeface.BOLD_ITALIC), s, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        i = end + 3
+                        continue
+                    }
+                }
                 text.startsWith("**", i) -> {
                     val end = text.indexOf("**", i + 2)
                     if (end > i + 2) {
@@ -90,9 +108,11 @@ object Markdown {
                 (text[i] == '*' || text[i] == '_') && i + 1 < text.length && text[i + 1] != ' ' -> {
                     val mark = text[i]
                     val end = text.indexOf(mark, i + 1)
-                    // "_" inside words (snake_case) is not italic.
-                    val wordInside = mark == '_' && i > 0 && text[i - 1].isLetterOrDigit()
-                    if (end > i + 1 && !wordInside) {
+                    // Word boundaries on both sides, so "2*3 + 4*5", "a*b" and "my_var_name" stay as they are.
+                    val openOk = i == 0 || !text[i - 1].isLetterOrDigit()
+                    val closeOk = end > i + 1 && text[end - 1] != ' ' &&
+                        (end + 1 >= text.length || !text[end + 1].isLetterOrDigit())
+                    if (openOk && closeOk) {
                         val s = out.length
                         out.append(text, i + 1, end)
                         out.setSpan(StyleSpan(Typeface.ITALIC), s, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)

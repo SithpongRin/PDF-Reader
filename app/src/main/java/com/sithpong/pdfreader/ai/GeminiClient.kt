@@ -23,6 +23,16 @@ class GeminiClient(private val apiKey: String) {
     /** An error from the API, with a message the user can understand. */
     class ApiException(val code: Int, val status: String, message: String) : IOException(message)
 
+    /** The connection in use, so [cancel] can stop a blocked read or upload at once. */
+    @Volatile private var active: HttpURLConnection? = null
+    @Volatile private var cancelled = false
+
+    /** Stop whatever this client is doing (safe from any thread). */
+    fun cancel() {
+        cancelled = true
+        runCatching { active?.disconnect() }
+    }
+
     // ------------------------------------------------------------------ models
 
     /** Text models that support generateContent, newest first. */
@@ -30,7 +40,8 @@ class GeminiClient(private val apiKey: String) {
         val out = ArrayList<Model>()
         var pageToken: String? = null
         do {
-            val url = "$BASE/models?pageSize=200" + (pageToken?.let { "&pageToken=$it" } ?: "")
+            val url = "$BASE/models?pageSize=200" +
+                (pageToken?.let { "&pageToken=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")
             val json = JSONObject(request("GET", url))
             val arr = json.optJSONArray("models") ?: JSONArray()
             for (i in 0 until arr.length()) {
@@ -59,19 +70,18 @@ class GeminiClient(private val apiKey: String) {
         prefs.cachedUpload(cacheKey)?.let { return it }
 
         var temp: File? = null
+        val stop = { cancelled || isCancelled() }
         try {
-            val length: Long
-            val open: () -> InputStream
-            if (size > 0) {
-                length = size
-                open = { openStream(context, uri) }
-            } else {
+            // The upload must send exactly the announced number of bytes. Only a real file's length
+            // is exact; content providers may report a stale size, so copy those to a temp file.
+            val source: File = if (uri.scheme == "file") File(uri.path!!) else {
                 val t = File.createTempFile("ai-", ".pdf", context.cacheDir)
                 temp = t
                 openStream(context, uri).use { input -> t.outputStream().use { input.copyTo(it) } }
-                length = t.length()
-                open = { t.inputStream() }
+                t
             }
+            val length = source.length()
+            if (length <= 0) throw IOException("The document is empty")
 
             // 1. Start a resumable upload.
             val start = connect("POST", "$UPLOAD/files").apply {
@@ -82,11 +92,15 @@ class GeminiClient(private val apiKey: String) {
                 setRequestProperty("Content-Type", "application/json")
                 doOutput = true
             }
-            val meta = JSONObject().put("file", JSONObject().put("display_name", displayName.take(120))).toString()
-            start.outputStream.use { it.write(meta.toByteArray()) }
-            checkOk(start)
-            val uploadUrl = start.getHeaderField("X-Goog-Upload-URL") ?: throw IOException("Upload failed")
-            start.disconnect()
+            val uploadUrl = try {
+                val meta = JSONObject().put("file", JSONObject().put("display_name", displayName.take(120))).toString()
+                start.outputStream.use { it.write(meta.toByteArray()) }
+                checkOk(start)
+                start.getHeaderField("X-Goog-Upload-URL") ?: throw IOException("Upload failed")
+            } finally {
+                start.disconnect()
+            }
+            if (URL(uploadUrl).protocol != "https") throw IOException("Upload failed")
 
             // 2. Send the bytes and finalize.
             val up = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
@@ -98,31 +112,37 @@ class GeminiClient(private val apiKey: String) {
                 setRequestProperty("X-Goog-Upload-Offset", "0")
                 setRequestProperty("X-Goog-Upload-Command", "upload, finalize")
             }
-            open().use { input ->
-                up.outputStream.use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        if (isCancelled()) throw IOException("Cancelled")
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
+            active = up
+            val file = try {
+                source.inputStream().use { input ->
+                    up.outputStream.use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            if (stop()) throw IOException("Cancelled")
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                        }
                     }
                 }
+                JSONObject(readBody(up)).getJSONObject("file")
+            } finally {
+                up.disconnect()
+                active = null
             }
-            val file = JSONObject(readBody(up)).getJSONObject("file")
-            up.disconnect()
 
-            // 3. Wait until Gemini has processed it.
+            // 3. Wait until Gemini has processed it (must be ACTIVE before it can be used).
             var state = file.optString("state")
             val name = file.getString("name")
             var waited = 0
             while (state == "PROCESSING" && waited < 90) {
-                if (isCancelled()) throw IOException("Cancelled")
+                if (stop()) throw IOException("Cancelled")
                 Thread.sleep(1500)
                 waited++
                 state = JSONObject(request("GET", "$BASE/$name")).optString("state")
             }
             if (state == "FAILED") throw ApiException(0, "FAILED", "Gemini could not read this PDF.")
+            if (state.isNotEmpty() && state != "ACTIVE") throw ApiException(0, state, "Gemini is still reading this PDF. Please try again in a minute.")
             val fileUri = file.getString("uri")
             prefs.cacheUpload(cacheKey, fileUri)
             return fileUri
@@ -157,16 +177,21 @@ class GeminiClient(private val apiKey: String) {
             readTimeout = 180_000
             doOutput = true
         }
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
-        checkOk(conn)
+        val stop = { cancelled || isCancelled() }
+        active = conn
         val full = StringBuilder()
+        var blocked: String? = null
         try {
+            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            checkOk(conn)
             conn.inputStream.bufferedReader().useLines { lines ->
                 for (line in lines) {
-                    if (isCancelled()) break
+                    if (stop()) break
                     if (!line.startsWith("data:")) continue
                     val json = runCatching { JSONObject(line.removePrefix("data:").trim()) }.getOrNull() ?: continue
                     json.optJSONObject("error")?.let { throw ApiException(it.optInt("code"), it.optString("status"), it.optString("message")) }
+                    // The question itself was blocked: no candidates at all.
+                    json.optJSONObject("promptFeedback")?.optString("blockReason")?.takeIf { it.isNotEmpty() }?.let { blocked = it }
                     val cand = json.optJSONArray("candidates")?.optJSONObject(0) ?: continue
                     val parts = cand.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
                     for (i in 0 until parts.length()) {
@@ -178,13 +203,20 @@ class GeminiClient(private val apiKey: String) {
                             onText(t)
                         }
                     }
-                    if (cand.optString("finishReason") == "SAFETY" && full.isEmpty()) {
-                        throw ApiException(0, "SAFETY", "Gemini declined to answer this question.")
-                    }
+                    val reason = cand.optString("finishReason")
+                    if (reason in BLOCK_REASONS) blocked = reason
                 }
             }
+        } catch (e: IOException) {
+            if (stop()) return full.toString() // Stop pressed: the disconnect ends the read
+            throw e
         } finally {
             conn.disconnect()
+            active = null
+        }
+        if (full.isEmpty() && !stop()) {
+            throw if (blocked != null) ApiException(0, blocked!!, "Gemini declined to answer this ($blocked). Try asking differently.")
+            else ApiException(0, "EMPTY", "Gemini returned no answer. Please try again.")
         }
         return full.toString()
     }
@@ -224,6 +256,7 @@ class GeminiClient(private val apiKey: String) {
     companion object {
         private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
         private const val UPLOAD = "https://generativelanguage.googleapis.com/upload/v1beta"
+        private val BLOCK_REASONS = setOf("SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII", "OTHER")
         private val EXCLUDE = listOf("embedding", "aqa", "tts", "image-generation", "-image", "imagen", "live", "audio", "robotics")
 
         /** "models/gemini-2.5-flash" -> 2.5 for sorting. */

@@ -42,6 +42,8 @@ class AiActivity : Activity() {
     @Volatile private var fileUri: String? = null
     private var busy = false
     private val cancelled = AtomicBoolean(false)
+    @Volatile private var activeClient: GeminiClient? = null
+    private var fetchingModels = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -75,10 +77,7 @@ class AiActivity : Activity() {
         send.setOnClickListener {
             if (busy) stop() else {
                 val q = input.text.toString().trim()
-                if (q.isNotEmpty()) {
-                    input.setText("")
-                    ask(q, q)
-                }
+                if (q.isNotEmpty()) ask(q, q, fromInput = true)
             }
         }
         setupAction(R.id.actSummarize, R.drawable.ic_summary, R.string.act_summarize, PROMPT_SUMMARY)
@@ -117,9 +116,11 @@ class AiActivity : Activity() {
     // ------------------------------------------------------------------ asking
 
     /** [shown] is what appears in the chat; [prompt] is what Gemini receives. */
-    private fun ask(shown: String, prompt: String) {
+    private fun ask(shown: String, prompt: String, fromInput: Boolean = false) {
+        if (busy) return
         val key = SecretStore.load(this) ?: return AiSettingsActivity.open(this)
         val model = prefs.model ?: run { chooseModel(); return }
+        if (fromInput) input.setText("") // only once we know the question will be sent
         hideKeyboard()
         emptyState.visibility = View.GONE
 
@@ -137,8 +138,9 @@ class AiActivity : Activity() {
         setBusy(true)
         cancelled.set(false)
 
+        val client = GeminiClient(key)
+        activeClient = client
         thread(name = "gemini-chat") {
-            val client = GeminiClient(key)
             val text = StringBuilder()
             val pending = AtomicBoolean(false)
             val result = runCatching {
@@ -146,14 +148,16 @@ class AiActivity : Activity() {
                 while (true) {
                     try {
                         val uri = fileUri ?: client.uploadPdf(this, docUri, docName, prefs) { cancelled.get() }.also { fileUri = it }
-                        main.post { answer.progress = getString(R.string.thinking); update(answer) }
+                        main.post { if (!isDestroyed) { answer.progress = getString(R.string.thinking); update(answer) } }
                         client.streamChat(model, systemPrompt(), contents(turns, uri), { cancelled.get() }) { piece ->
                             synchronized(text) { text.append(piece) }
                             if (pending.compareAndSet(false, true)) {
                                 main.postDelayed({
                                     pending.set(false)
-                                    answer.text = synchronized(text) { text.toString() }
-                                    update(answer)
+                                    if (!isDestroyed) {
+                                        answer.text = synchronized(text) { text.toString() }
+                                        update(answer)
+                                    }
                                 }, 60)
                             }
                         }
@@ -165,6 +169,15 @@ class AiActivity : Activity() {
                             attempt++
                             client.forgetUpload(this, docUri, prefs)
                             fileUri = null
+                            // Start the answer over and show that the document is read again.
+                            synchronized(text) { text.setLength(0) }
+                            main.post {
+                                if (!isDestroyed) {
+                                    answer.text = ""
+                                    answer.progress = getString(R.string.reading_document)
+                                    update(answer)
+                                }
+                            }
                             continue
                         }
                         throw e
@@ -182,6 +195,7 @@ class AiActivity : Activity() {
                 if (answer.text.isEmpty() && answer.error == null && cancelled.get()) answer.error = "Stopped."
                 update(answer)
                 setBusy(false)
+                if (activeClient === client) activeClient = null
             }
         }
     }
@@ -252,6 +266,8 @@ class AiActivity : Activity() {
 
     private fun stop() {
         cancelled.set(true)
+        // Closing the connection also ends a read that is waiting for the first words.
+        thread(name = "gemini-stop") { activeClient?.cancel() }
     }
 
     private fun hideKeyboard() {
@@ -262,11 +278,14 @@ class AiActivity : Activity() {
         val key = SecretStore.load(this) ?: return AiSettingsActivity.open(this)
         val models = prefs.models
         if (models.isEmpty()) {
+            if (fetchingModels) return
+            fetchingModels = true
             modelLabel.text = getString(R.string.key_checking)
             thread(name = "gemini-models") {
                 val r = runCatching { GeminiClient(key).listModels() }
                 runOnUiThread {
-                    if (isDestroyed) return@runOnUiThread
+                    fetchingModels = false
+                    if (isDestroyed || isFinishing) return@runOnUiThread
                     r.onSuccess {
                         prefs.models = it
                         if (prefs.model == null) prefs.model = AiSettingsActivity.defaultModel(it)?.name
@@ -296,6 +315,8 @@ class AiActivity : Activity() {
 
     override fun onDestroy() {
         cancelled.set(true)
+        main.removeCallbacksAndMessages(null)
+        activeClient?.let { c -> thread(name = "gemini-stop") { c.cancel() } }
         super.onDestroy()
     }
 

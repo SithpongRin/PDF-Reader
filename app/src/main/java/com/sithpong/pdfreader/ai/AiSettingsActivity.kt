@@ -28,7 +28,8 @@ class AiSettingsActivity : Activity() {
     private lateinit var modelsEmpty: TextView
     private lateinit var modelsLoading: View
     private var keyVisible = false
-    private var loading = false
+    /** Increases on every save/remove/load; answers from an older request are ignored. */
+    private var loadToken = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -86,9 +87,12 @@ class AiSettingsActivity : Activity() {
     }
 
     private fun removeKey() {
+        loadToken++ // drop any model list still loading for the old key
+        modelsLoading.visibility = View.GONE
         SecretStore.clear(this)
         prefs.clearUploads()
         prefs.models = emptyList()
+        prefs.model = null
         keyInput.setText("")
         findViewById<View>(R.id.removeKey).visibility = View.GONE
         status("", ok = false)
@@ -100,15 +104,13 @@ class AiSettingsActivity : Activity() {
             status(getString(R.string.key_empty), ok = false)
             return
         }
-        if (loading) return
-        loading = true
+        val token = ++loadToken
         modelsLoading.visibility = View.VISIBLE
         if (showStatus) status(getString(R.string.key_checking), ok = false)
         thread(name = "gemini-models") {
             val result = runCatching { GeminiClient(key).listModels() }
             runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
-                loading = false
+                if (isDestroyed || token != loadToken) return@runOnUiThread
                 modelsLoading.visibility = View.GONE
                 result.onSuccess { models ->
                     prefs.models = models

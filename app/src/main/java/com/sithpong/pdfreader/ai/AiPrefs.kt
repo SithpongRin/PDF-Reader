@@ -44,13 +44,24 @@ class AiPrefs(context: Context) {
     // ---------------- uploaded file cache (Gemini keeps files for 48 h) ----------------
 
     fun cachedUpload(key: String): String? {
-        val o = prefs.getString("up_$key", null)?.let { JSONObject(it) } ?: return null
-        return if (o.optLong("expires") > System.currentTimeMillis()) o.optString("uri") else null
+        val o = prefs.getString("up_$key", null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
+        val uri = o.optString("uri").takeIf { it.isNotEmpty() }
+        if (uri == null || o.optLong("expires") <= System.currentTimeMillis()) {
+            forgetUpload(key)
+            return null
+        }
+        return uri
     }
 
     fun cacheUpload(key: String, uri: String) {
-        val expires = System.currentTimeMillis() + 44 * 60 * 60 * 1000L
-        prefs.edit().putString("up_$key", JSONObject().put("uri", uri).put("expires", expires).toString()).apply()
+        val now = System.currentTimeMillis()
+        val e = prefs.edit()
+        // Drop expired entries so the file doesn't grow forever.
+        prefs.all.forEach { (k, v) ->
+            if (k.startsWith("up_") && (runCatching { JSONObject(v as String).optLong("expires") }.getOrDefault(0L) <= now)) e.remove(k)
+        }
+        e.putString("up_$key", JSONObject().put("uri", uri).put("expires", now + 44 * 60 * 60 * 1000L).toString())
+        e.apply()
     }
 
     fun forgetUpload(key: String) = prefs.edit().remove("up_$key").apply()
