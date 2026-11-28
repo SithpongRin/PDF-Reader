@@ -1,0 +1,267 @@
+package com.sithpong.pdfreader.ai
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+
+/**
+ * Minimal client for the Gemini API (generativelanguage.googleapis.com).
+ * The API key is sent in a header (never in the URL). All calls are blocking.
+ */
+class GeminiClient(private val apiKey: String) {
+
+    data class Model(val name: String, val displayName: String, val description: String)
+
+    /** An error from the API, with a message the user can understand. */
+    class ApiException(val code: Int, val status: String, message: String) : IOException(message)
+
+    // ------------------------------------------------------------------ models
+
+    /** Text models that support generateContent, newest first. */
+    fun listModels(): List<Model> {
+        val out = ArrayList<Model>()
+        var pageToken: String? = null
+        do {
+            val url = "$BASE/models?pageSize=200" + (pageToken?.let { "&pageToken=$it" } ?: "")
+            val json = JSONObject(request("GET", url))
+            val arr = json.optJSONArray("models") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val m = arr.getJSONObject(i)
+                val name = m.optString("name")
+                val methods = m.optJSONArray("supportedGenerationMethods")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+                if ("generateContent" !in methods) continue
+                if (!name.contains("gemini")) continue
+                if (EXCLUDE.any { name.contains(it) }) continue
+                out.add(Model(name, m.optString("displayName", name.removePrefix("models/")), m.optString("description")))
+            }
+            pageToken = json.optString("nextPageToken").takeIf { it.isNotEmpty() }
+        } while (pageToken != null)
+        return out.sortedWith(compareByDescending<Model> { versionOf(it.name) }.thenBy { it.name })
+    }
+
+    // ------------------------------------------------------------------ files
+
+    /**
+     * Uploads the PDF once (Gemini keeps it 48 h) and returns its file URI. Reuses an earlier
+     * upload of the same document while it is still valid.
+     */
+    fun uploadPdf(context: Context, uri: Uri, displayName: String, prefs: AiPrefs, isCancelled: () -> Boolean): String {
+        val size = sizeOf(context, uri)
+        val cacheKey = sha1("$uri|$size|${sha1(apiKey)}")
+        prefs.cachedUpload(cacheKey)?.let { return it }
+
+        var temp: File? = null
+        try {
+            val length: Long
+            val open: () -> InputStream
+            if (size > 0) {
+                length = size
+                open = { openStream(context, uri) }
+            } else {
+                val t = File.createTempFile("ai-", ".pdf", context.cacheDir)
+                temp = t
+                openStream(context, uri).use { input -> t.outputStream().use { input.copyTo(it) } }
+                length = t.length()
+                open = { t.inputStream() }
+            }
+
+            // 1. Start a resumable upload.
+            val start = connect("POST", "$UPLOAD/files").apply {
+                setRequestProperty("X-Goog-Upload-Protocol", "resumable")
+                setRequestProperty("X-Goog-Upload-Command", "start")
+                setRequestProperty("X-Goog-Upload-Header-Content-Length", length.toString())
+                setRequestProperty("X-Goog-Upload-Header-Content-Type", "application/pdf")
+                setRequestProperty("Content-Type", "application/json")
+                doOutput = true
+            }
+            val meta = JSONObject().put("file", JSONObject().put("display_name", displayName.take(120))).toString()
+            start.outputStream.use { it.write(meta.toByteArray()) }
+            checkOk(start)
+            val uploadUrl = start.getHeaderField("X-Goog-Upload-URL") ?: throw IOException("Upload failed")
+            start.disconnect()
+
+            // 2. Send the bytes and finalize.
+            val up = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 20_000
+                readTimeout = 120_000
+                doOutput = true
+                setFixedLengthStreamingMode(length)
+                setRequestProperty("X-Goog-Upload-Offset", "0")
+                setRequestProperty("X-Goog-Upload-Command", "upload, finalize")
+            }
+            open().use { input ->
+                up.outputStream.use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        if (isCancelled()) throw IOException("Cancelled")
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            val file = JSONObject(readBody(up)).getJSONObject("file")
+            up.disconnect()
+
+            // 3. Wait until Gemini has processed it.
+            var state = file.optString("state")
+            val name = file.getString("name")
+            var waited = 0
+            while (state == "PROCESSING" && waited < 90) {
+                if (isCancelled()) throw IOException("Cancelled")
+                Thread.sleep(1500)
+                waited++
+                state = JSONObject(request("GET", "$BASE/$name")).optString("state")
+            }
+            if (state == "FAILED") throw ApiException(0, "FAILED", "Gemini could not read this PDF.")
+            val fileUri = file.getString("uri")
+            prefs.cacheUpload(cacheKey, fileUri)
+            return fileUri
+        } finally {
+            temp?.delete()
+        }
+    }
+
+    fun forgetUpload(context: Context, uri: Uri, prefs: AiPrefs) {
+        prefs.forgetUpload(sha1("$uri|${sizeOf(context, uri)}|${sha1(apiKey)}"))
+    }
+
+    // ------------------------------------------------------------------ chat
+
+    /**
+     * Streams an answer. [contents] is the whole conversation in Gemini format.
+     * [onText] receives each new piece of text. Returns the full answer.
+     */
+    fun streamChat(
+        model: String,
+        system: String,
+        contents: JSONArray,
+        isCancelled: () -> Boolean,
+        onText: (String) -> Unit,
+    ): String {
+        val body = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
+            .put("contents", contents)
+            .put("generationConfig", JSONObject().put("temperature", 0.4))
+        val conn = connect("POST", "$BASE/$model:streamGenerateContent?alt=sse").apply {
+            setRequestProperty("Content-Type", "application/json")
+            readTimeout = 180_000
+            doOutput = true
+        }
+        conn.outputStream.use { it.write(body.toString().toByteArray()) }
+        checkOk(conn)
+        val full = StringBuilder()
+        try {
+            conn.inputStream.bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    if (isCancelled()) break
+                    if (!line.startsWith("data:")) continue
+                    val json = runCatching { JSONObject(line.removePrefix("data:").trim()) }.getOrNull() ?: continue
+                    json.optJSONObject("error")?.let { throw ApiException(it.optInt("code"), it.optString("status"), it.optString("message")) }
+                    val cand = json.optJSONArray("candidates")?.optJSONObject(0) ?: continue
+                    val parts = cand.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
+                    for (i in 0 until parts.length()) {
+                        val p = parts.getJSONObject(i)
+                        if (p.optBoolean("thought")) continue
+                        val t = p.optString("text")
+                        if (t.isNotEmpty()) {
+                            full.append(t)
+                            onText(t)
+                        }
+                    }
+                    if (cand.optString("finishReason") == "SAFETY" && full.isEmpty()) {
+                        throw ApiException(0, "SAFETY", "Gemini declined to answer this question.")
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+        return full.toString()
+    }
+
+    // ------------------------------------------------------------------ http
+
+    private fun connect(method: String, url: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 20_000
+            readTimeout = 60_000
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+
+    private fun request(method: String, url: String): String {
+        val c = connect(method, url)
+        try {
+            return readBody(c)
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    private fun readBody(c: HttpURLConnection): String {
+        checkOk(c)
+        return c.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    private fun checkOk(c: HttpURLConnection) {
+        val code = c.responseCode
+        if (code in 200..299) return
+        val text = runCatching { c.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull() ?: ""
+        val err = runCatching { JSONObject(text).getJSONObject("error") }.getOrNull()
+        throw ApiException(code, err?.optString("status") ?: "", err?.optString("message") ?: "HTTP $code")
+    }
+
+    companion object {
+        private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
+        private const val UPLOAD = "https://generativelanguage.googleapis.com/upload/v1beta"
+        private val EXCLUDE = listOf("embedding", "aqa", "tts", "image-generation", "-image", "imagen", "live", "audio", "robotics")
+
+        /** "models/gemini-2.5-flash" -> 2.5 for sorting. */
+        private fun versionOf(name: String): Double =
+            Regex("""gemini-(\d+(?:\.\d+)?)""").find(name)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+
+        fun sizeOf(context: Context, uri: Uri): Long {
+            if (uri.scheme == "file") return uri.path?.let { File(it).length() } ?: -1
+            return try {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+                    if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L
+                } ?: -1L
+            } catch (_: Exception) {
+                -1L
+            }
+        }
+
+        private fun openStream(context: Context, uri: Uri): InputStream =
+            if (uri.scheme == "file") File(uri.path!!).inputStream()
+            else context.contentResolver.openInputStream(uri) ?: throw IOException("Cannot read the document")
+
+        fun sha1(s: String): String =
+            MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+
+        /** Turns any error into one short sentence for the user. */
+        fun friendlyError(e: Throwable): String = when {
+            e is ApiException && e.message?.contains("API key", ignoreCase = true) == true ->
+                "Your API key is not valid. Check it in AI settings."
+            e is ApiException && e.code == 429 ->
+                "Gemini quota reached for this model. Wait a minute or choose another model."
+            e is ApiException && e.code == 404 -> "This model is not available. Choose another model."
+            e is ApiException && e.code == 403 -> "Your API key is not allowed to use this. Check it in Google AI Studio."
+            e is ApiException && e.code == 413 -> "This PDF is too large for Gemini."
+            e is ApiException && e.code in 500..599 -> "Gemini is busy right now. Please try again."
+            e is ApiException -> e.message ?: "Gemini error."
+            e is java.net.UnknownHostException || e is java.net.SocketTimeoutException || e is java.net.ConnectException ->
+                "No internet connection."
+            else -> e.message ?: "Something went wrong."
+        }
+    }
+}

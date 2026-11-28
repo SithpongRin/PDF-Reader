@@ -281,6 +281,7 @@ class MainActivity : Activity() {
 
     private fun showMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, 4, 0, R.string.ai_settings)
         popup.menu.add(0, 1, 0, R.string.check_updates)
         popup.menu.add(0, 2, 1, R.string.auto_check).apply {
             isCheckable = true
@@ -291,6 +292,7 @@ class MainActivity : Activity() {
             when (it.itemId) {
                 1 -> updateUi.check(userInitiated = true)
                 2 -> library.autoCheckUpdates = !library.autoCheckUpdates
+                4 -> com.sithpong.pdfreader.ai.AiSettingsActivity.open(this)
             }
             true
         }

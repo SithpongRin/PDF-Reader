@@ -10,4 +10,8 @@
     <color name="viewer_bg">#E9E9EE</color>
     <color name="bar_bg">#F2FFFFFF</color>
     <color name="chip_bg">#ECECF0</color>
+    <color name="ai">#5B5BD6</color>
+    <color name="ai_soft">#ECECFD</color>
+    <color name="ok">#1E9E5A</color>
+    <color name="code_bg">#1A000000</color>
 </resources>

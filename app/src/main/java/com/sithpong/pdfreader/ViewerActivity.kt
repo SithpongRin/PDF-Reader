@@ -234,6 +234,9 @@ class ViewerActivity : Activity(), DocumentView.Listener {
     private fun setupBars() {
         findViewById<View>(R.id.back).setOnClickListener { finish() }
         findViewById<View>(R.id.search).setOnClickListener { openSearch() }
+        findViewById<View>(R.id.ai).setOnClickListener {
+            if (opened) com.sithpong.pdfreader.ai.AiActivity.open(this, uriKey, name)
+        }
         findViewById<View>(R.id.more).setOnClickListener { showMoreMenu(it) }
         findViewById<View>(R.id.closeSearch).setOnClickListener { closeSearch() }
         findViewById<View>(R.id.prevMatch).setOnClickListener { stepMatch(-1) }

@@ -76,6 +76,16 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ai.AiActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ai.AiSettingsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <receiver
             android:name=".update.InstallReceiver"
             android:exported="false" />

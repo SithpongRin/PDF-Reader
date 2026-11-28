@@ -65,6 +65,12 @@
                 android:textStyle="bold" />
 
             <ImageButton
+                android:id="@+id/ai"
+                style="@style/BarButton"
+                android:contentDescription="@string/ask_ai"
+                android:src="@drawable/ic_sparkle" />
+
+            <ImageButton
                 android:id="@+id/search"
                 style="@style/BarButton"
                 android:contentDescription="@string/search_hint"
