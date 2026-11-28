@@ -2,9 +2,9 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:paddingStart="48dp"
-    android:paddingTop="10dp"
-    android:paddingBottom="4dp">
+    android:paddingStart="64dp"
+    android:paddingTop="14dp"
+    android:paddingEnd="4dp">
 
     <TextView
         android:id="@+id/text"
@@ -14,8 +14,8 @@
         android:background="@drawable/bg_bubble_user"
         android:lineSpacingExtra="3dp"
         android:paddingHorizontal="16dp"
-        android:paddingVertical="11dp"
+        android:paddingVertical="10dp"
         android:textColor="@color/text"
         android:textIsSelectable="true"
-        android:textSize="15sp" />
+        android:textSize="15.5sp" />
 </FrameLayout>

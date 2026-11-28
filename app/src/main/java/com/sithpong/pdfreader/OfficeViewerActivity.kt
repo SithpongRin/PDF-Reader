@@ -54,6 +54,7 @@ class OfficeViewerActivity : Activity() {
         }
         findViewById<View>(R.id.back).setOnClickListener { finish() }
         findViewById<View>(R.id.share).setOnClickListener { uri?.let { Sharing.share(this, it, kind) } }
+        findViewById<View>(R.id.ai).setOnClickListener { askAi() }
 
         val target = resolveUri(intent) ?: return fail()
         val givenName = intent.getStringExtra(EXTRA_NAME)
@@ -84,6 +85,7 @@ class OfficeViewerActivity : Activity() {
                 name = saved ?: rawName
                 findViewById<TextView>(R.id.title).text = name
                 result.onSuccess { r ->
+                    html = r.html
                     findViewById<View>(R.id.loading).visibility = View.GONE
                     web.visibility = View.VISIBLE
                     web.loadDataWithBaseURL(null, r.html, "text/html", "utf-8", null)
@@ -93,6 +95,28 @@ class OfficeViewerActivity : Activity() {
                     if (u.toString().isNotEmpty()) library.removeRecent(u.toString())
                     fail()
                 }
+            }
+        }
+    }
+
+    /** Converted page, kept so the AI can read the document's text. */
+    private var html: String? = null
+
+    /** Gemini can't read .docx/.xlsx files, so it gets the document's text (tables as tab-separated rows). */
+    private fun askAi() {
+        val page = html ?: return
+        val u = uri ?: return
+        val docName = name
+        thread(name = "ai-text") {
+            val file = runCatching {
+                val dir = File(cacheDir, "ai_text").apply { mkdirs() }
+                File(dir, com.sithpong.pdfreader.ai.GeminiClient.sha1(u.toString()) + ".txt").apply {
+                    writeText(OfficeHtml.toPlainText(page))
+                }
+            }.getOrNull()
+            runOnUiThread {
+                if (file == null || isDestroyed) return@runOnUiThread
+                com.sithpong.pdfreader.ai.AiActivity.openText(this, u.toString(), docName, file.path)
             }
         }
     }

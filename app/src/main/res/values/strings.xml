@@ -54,6 +54,7 @@
     <string name="ask_ai_hint">Ask anything about this document…</string>
     <string name="ai_empty_title">Ask about this document</string>
     <string name="ai_empty_subtitle">Gemini reads the whole PDF, including scanned pages and Khmer text.</string>
+    <string name="ai_empty_subtitle_office">Gemini reads the text and tables of this document.</string>
     <string name="ai_no_key_title">Add your Gemini API key</string>
     <string name="ai_no_key_subtitle">It is free to create one in Google AI Studio. It takes about a minute.</string>
     <string name="add_api_key">Add API key</string>
@@ -65,6 +66,8 @@
     <string name="thinking">Thinking…</string>
     <string name="copied">Copied</string>
     <string name="choose_model">Choose model</string>
+    <string name="retry">Retry</string>
+    <string name="change_model">Change model</string>
     <string name="ai_pdf_only">AI works with PDF files.</string>
     <string name="scan">Scan</string>
     <string name="scan_title">Create PDF</string>

@@ -19,15 +19,50 @@ object DocxToHtml {
         val rels = OfficeHtml.readRels(zip, "word/_rels/document.xml.rels")
         val entry = zip.getEntry("word/document.xml") ?: throw IllegalArgumentException("Not a Word document")
         val body = StringBuilder()
-        val truncated = zip.getInputStream(entry).use { Converter(zip, rels, body).run(it) }
+        val numbering = runCatching { DocxNumbering(zip) }.getOrNull()
+        val baseSize = runCatching { defaultFontSize(zip) }.getOrNull() ?: 11f
+        val truncated = zip.getInputStream(entry).use { Converter(zip, rels, body, numbering, baseSize).run(it) }
         return OfficeHtml.Result(OfficeHtml.page(body.toString(), DOC_CSS), truncated)
+    }
+
+    /** Document's normal text size in pt (docDefaults, else the "Normal" style), so sizes are relative to it. */
+    private fun defaultFontSize(zip: ZipFile): Float? {
+        val entry = zip.getEntry("word/styles.xml") ?: return null
+        var defaults: Float? = null
+        var normal: Float? = null
+        zip.getInputStream(entry).use { input ->
+            val p = OfficeHtml.newParser(input)
+            var inDefaults = false
+            var inNormal = false
+            while (p.next() != XmlPullParser.END_DOCUMENT) {
+                if (p.eventType == XmlPullParser.START_TAG) when (p.name) {
+                    "w:rPrDefault" -> inDefaults = true
+                    "w:style" -> inNormal = p.getAttributeValue(null, "w:styleId") == "Normal"
+                    "w:sz" -> {
+                        val pt = p.getAttributeValue(null, "w:val")?.toFloatOrNull()?.div(2f)
+                        if (inDefaults && defaults == null) defaults = pt
+                        if (inNormal && normal == null) normal = pt
+                    }
+                } else if (p.eventType == XmlPullParser.END_TAG) when (p.name) {
+                    "w:rPrDefault" -> inDefaults = false
+                    "w:style" -> inNormal = false
+                }
+            }
+        }
+        return (normal ?: defaults)?.takeIf { it in 6f..40f }
     }
 
     private class Para {
         val html = StringBuilder()
         var style = ""
         var align = ""
-        var list = false
+        var numId: String? = null
+        var ilvl = 0
+        var left: Float? = null       // pt
+        var firstLine: Float? = null  // pt, negative = hanging
+        var before: Float? = null     // pt
+        var after: Float? = null      // pt
+        var line: Float? = null       // line height multiplier
     }
 
     private class Run {
@@ -41,7 +76,14 @@ object DocxToHtml {
         var vert = ""
     }
 
-    private class Converter(val zip: ZipFile, val rels: Map<String, String>, val out: StringBuilder) {
+    private class Converter(
+        val zip: ZipFile,
+        val rels: Map<String, String>,
+        val out: StringBuilder,
+        val numbering: DocxNumbering?,
+        val baseSize: Float,
+    ) {
+        private var inTcPr = false
         private val paras = ArrayDeque<Para>()
         // Runs can nest (a text box inside a run contains its own runs), so keep a stack.
         private val runs = ArrayDeque<Run>()
@@ -94,7 +136,27 @@ object DocxToHtml {
                             "both", "distribute" -> "justify"
                             else -> ""
                         }
-                        "w:numPr" -> if (inPPr) paras.lastOrNull()?.list = true
+                        "w:numId" -> if (inPPr) paras.lastOrNull()?.numId = p.attr("w:val")
+                        "w:ilvl" -> if (inPPr) paras.lastOrNull()?.ilvl = p.attr("w:val")?.toIntOrNull() ?: 0
+                        "w:spacing" -> if (inPPr && !inRPr) paras.lastOrNull()?.let { para ->
+                            p.twips("w:before")?.let { para.before = it }
+                            p.twips("w:after")?.let { para.after = it }
+                            val line = p.attr("w:line")?.toFloatOrNull()
+                            val rule = p.attr("w:lineRule")
+                            if (line != null && (rule == null || rule == "auto")) para.line = line / 240f
+                        }
+                        "w:ind" -> if (inPPr && !inRPr) paras.lastOrNull()?.let { para ->
+                            (p.twips("w:left") ?: p.twips("w:start"))?.let { para.left = it }
+                            p.twips("w:firstLine")?.let { para.firstLine = it }
+                            p.twips("w:hanging")?.let { para.firstLine = -it }
+                        }
+                        "w:tcPr" -> inTcPr = true
+                        // Cell background colour (validated hex only).
+                        "w:shd" -> if (inTcPr) cellStart.lastOrNull()?.let { pos ->
+                            p.attr("w:fill")?.takeIf { it.matches(HEX) && !it.equals("FFFFFF", true) }?.let {
+                                sink().insert(pos + 3, " style=\"background:#$it\"")
+                            }
+                        }
                         "w:r" -> runs.addLast(Run())
                         "w:rPr" -> inRPr = true
                         "w:b" -> if (inRun && inRPr) run.bold = p.on()
@@ -117,6 +179,7 @@ object DocxToHtml {
                         "w:t" -> inText = false
                         "w:rPr" -> inRPr = false
                         "w:pPr" -> inPPr = false
+                        "w:tcPr" -> inTcPr = false
                         "w:r" -> runs.removeLastOrNull()
                         "w:p" -> closeParagraph()
                         "w:tc" -> {
@@ -136,16 +199,35 @@ object DocxToHtml {
         private fun closeParagraph() {
             val para = paras.removeLastOrNull() ?: return
             val tag = headingTag(para.style)
-            val style = if (para.align.isNotEmpty()) " style=\"text-align:${para.align}\"" else ""
             val content = para.html.toString()
             val target = sink()
-            when {
-                content.isBlank() && cellStart.isEmpty() -> target.append("<p class=\"e\">&nbsp;</p>")
-                content.isBlank() -> {}
-                para.list -> target.append("<p class=\"li\"$style>•&ensp;$content</p>")
-                else -> target.append("<$tag$style>$content</$tag>")
+            if (content.isBlank()) {
+                if (cellStart.isEmpty()) target.append("<p class=\"e\">&nbsp;</p>")
+                return
             }
+            // List label from Word's own numbering ("1.", "a)", "•" …).
+            val label = para.numId?.let { numbering?.next(it, para.ilvl) ?: "•" }
+            var left = para.left
+            var first = para.firstLine
+            if (label != null && left == null) {
+                left = 18f * (para.ilvl + 1)
+                first = -18f
+            }
+            val css = StringBuilder()
+            if (para.align.isNotEmpty()) css.append("text-align:${para.align};")
+            // Indents are capped so deep indents still fit a phone screen.
+            left?.takeIf { it > 0f }?.let { css.append("margin-left:${it.coerceAtMost(54f)}pt;") }
+            first?.takeIf { it != 0f }?.let { css.append("text-indent:${it.coerceIn(-36f, 36f)}pt;") }
+            para.before?.let { css.append("margin-top:${it.coerceAtMost(24f)}pt;") }
+            para.after?.let { css.append("margin-bottom:${it.coerceAtMost(24f)}pt;") }
+            para.line?.let { css.append("line-height:${it.coerceIn(1f, 3f)};") }
+            val style = if (css.isNotEmpty()) " style=\"$css\"" else ""
+            val text = if (label != null) OfficeHtml.escape(label) + "&ensp;" + content else content
+            target.append("<$tag$style>$text</$tag>")
         }
+
+        /** Twips (1/20 pt) attribute as points. */
+        private fun XmlPullParser.twips(name: String): Float? = attr(name)?.toFloatOrNull()?.div(20f)
 
         private fun headingTag(style: String): String {
             val s = style.lowercase()
@@ -163,7 +245,8 @@ object DocxToHtml {
             var html = OfficeHtml.escape(text)
             val css = StringBuilder()
             if (run.color.isNotEmpty()) css.append("color:#${run.color};")
-            if (run.sizePt in 6f..72f) css.append("font-size:${run.sizePt / 11f}em;")
+            // Relative to the document's normal size, so "normal" text stays the phone's reading size.
+            if (run.sizePt in 6f..72f && run.sizePt != baseSize) css.append("font-size:${run.sizePt / baseSize}em;")
             if (run.highlight.isNotEmpty()) css.append("background:${run.highlight};")
             if (run.bold) html = "<b>$html</b>"
             if (run.italic) html = "<i>$html</i>"
@@ -214,8 +297,8 @@ object DocxToHtml {
         h1{font-size:1.6em} h2{font-size:1.35em} h3{font-size:1.2em} h4,h5,h6{font-size:1.05em}
         h1,h2,h3,h4,h5,h6{margin:.6em 0 .4em}
         img{max-width:100%;height:auto}
-        .tw{overflow-x:auto;margin:.5em 0} table{border-collapse:collapse}
-        td{border:1px solid #999;padding:4px 6px;vertical-align:top} td p{margin:0}
+        .tw{overflow-x:auto;margin:.6em 0} table{border-collapse:collapse;width:100%}
+        td{border:1px solid #b9b9c0;padding:5px 7px;vertical-align:top} td p,td h2,td h3{margin:0}
         hr{border:0;border-top:1px dashed #bbb;margin:1em 0}
     """
 }

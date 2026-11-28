@@ -34,7 +34,7 @@ class AiActivity : Activity() {
     private lateinit var send: ImageButton
     private lateinit var emptyState: View
     private lateinit var modelLabel: TextView
-    private val adapter = ChatAdapter()
+    private val adapter = ChatAdapter(onRetry = { retry(it) }, onChangeModel = { chooseModel() })
     private val main = Handler(Looper.getMainLooper())
 
     private lateinit var docUri: Uri
@@ -52,10 +52,16 @@ class AiActivity : Activity() {
         prefs = AiPrefs(this)
         docUri = Uri.parse(intent.getStringExtra(EXTRA_URI) ?: run { finish(); return })
         docName = intent.getStringExtra(EXTRA_NAME) ?: docName
+        textFile = intent.getStringExtra(EXTRA_TEXT_FILE)?.let { java.io.File(it) }
 
         list = findViewById(R.id.messages)
         input = findViewById(R.id.input)
         send = findViewById(R.id.send)
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) = updateSendButton()
+        })
         emptyState = findViewById(R.id.emptyState)
         modelLabel = findViewById(R.id.modelLabel)
         findViewById<TextView>(R.id.docName).text = docName
@@ -84,11 +90,13 @@ class AiActivity : Activity() {
         setupAction(R.id.actKeyPoints, R.drawable.ic_list, R.string.act_key_points, PROMPT_KEY_POINTS)
         setupAction(R.id.actExplain, R.drawable.ic_bulb, R.string.act_explain, PROMPT_EXPLAIN)
         setupAction(R.id.actQuiz, R.drawable.ic_quiz, R.string.act_quiz, PROMPT_QUIZ)
+        updateSendButton()
     }
 
     override fun onResume() {
         super.onResume()
         refreshState()
+        prefetch()
     }
 
     private fun setupAction(id: Int, icon: Int, label: Int, prompt: String) {
@@ -106,7 +114,13 @@ class AiActivity : Activity() {
         }
         modelLabel.text = if (hasKey) prefs.modelLabel() else getString(R.string.choose_model)
         findViewById<TextView>(R.id.emptyTitle).setText(if (hasKey) R.string.ai_empty_title else R.string.ai_no_key_title)
-        findViewById<TextView>(R.id.emptySubtitle).setText(if (hasKey) R.string.ai_empty_subtitle else R.string.ai_no_key_subtitle)
+        findViewById<TextView>(R.id.emptySubtitle).setText(
+            when {
+                !hasKey -> R.string.ai_no_key_subtitle
+                textFile != null -> R.string.ai_empty_subtitle_office
+                else -> R.string.ai_empty_subtitle
+            }
+        )
         findViewById<View>(R.id.addKeyButton).visibility = if (hasKey) View.GONE else View.VISIBLE
         findViewById<View>(R.id.actions).visibility = if (hasKey) View.VISIBLE else View.GONE
         findViewById<View>(R.id.inputBar).visibility = if (hasKey) View.VISIBLE else View.GONE
@@ -128,7 +142,9 @@ class AiActivity : Activity() {
         val turns = buildTurns(adapter.messages.toList(), prompt)
         val user = ChatAdapter.Message(fromUser = true, text = shown).apply { done = true }
         val answer = ChatAdapter.Message(fromUser = false).apply {
-            progress = getString(if (fileUri == null) R.string.reading_document else R.string.thinking)
+            progress = getString(if (fileUri == null && textFile == null) R.string.reading_document else R.string.thinking)
+            retryShown = shown
+            retryPrompt = prompt
         }
         prompts[user] = prompt
         adapter.messages.add(user)
@@ -147,7 +163,7 @@ class AiActivity : Activity() {
                 var attempt = 0
                 while (true) {
                     try {
-                        val uri = fileUri ?: client.uploadPdf(this, docUri, docName, prefs) { cancelled.get() }.also { fileUri = it }
+                        val uri = ensureUploaded(client)
                         main.post { if (!isDestroyed) { answer.progress = getString(R.string.thinking); update(answer) } }
                         client.streamChat(model, systemPrompt(), contents(turns, uri), { cancelled.get() }) { piece ->
                             synchronized(text) { text.append(piece) }
@@ -190,7 +206,10 @@ class AiActivity : Activity() {
                 answer.done = true
                 answer.progress = null
                 result.onFailure { e ->
-                    if (!cancelled.get()) answer.error = GeminiClient.friendlyError(e)
+                    if (!cancelled.get()) {
+                        answer.error = GeminiClient.friendlyError(e)
+                        answer.quota = e is GeminiClient.ApiException && e.code == 429
+                    }
                 }
                 if (answer.text.isEmpty() && answer.error == null && cancelled.get()) answer.error = "Stopped."
                 update(answer)
@@ -202,6 +221,57 @@ class AiActivity : Activity() {
 
     /** The real prompts behind the chat bubbles (quick actions show a short label). */
     private val prompts = HashMap<ChatAdapter.Message, String>()
+
+    // ------------------------------------------------------------------ upload (once)
+
+    private val uploadLock = Any()
+    @Volatile private var prefetchClient: GeminiClient? = null
+    private var prefetching = false
+
+    /** Word/Excel: the document's text (Gemini can't read those files directly). Null for PDFs. */
+    private var textFile: java.io.File? = null
+
+    /** Uploads the PDF once; a question asked meanwhile simply waits for the same upload. */
+    private fun ensureUploaded(client: GeminiClient): String = synchronized(uploadLock) {
+        if (textFile != null) return@synchronized TEXT_DOC
+        fileUri ?: client.uploadPdf(this, docUri, docName, prefs) { cancelled.get() && client !== prefetchClient }
+            .also { fileUri = it }
+    }
+
+    /** The document as the first part of the conversation: the uploaded PDF, or the text itself. */
+    private fun documentPart(uploaded: String): JSONObject {
+        val tf = textFile
+        if (tf == null || uploaded != TEXT_DOC) {
+            return JSONObject().put("file_data", JSONObject().put("mime_type", "application/pdf").put("file_uri", uploaded))
+        }
+        val text = runCatching { tf.readText() }.getOrDefault("")
+        return JSONObject().put("text", "Content of the document \"$docName\" (converted to plain text; table cells are separated by tabs):\n\n$text")
+    }
+
+    /** Start reading the document as soon as the screen opens, so the first answer comes sooner. */
+    private fun prefetch() {
+        if (textFile != null) return
+        if (prefetching || fileUri != null || prefs.model == null) return
+        val key = SecretStore.load(this) ?: return
+        prefetching = true
+        val client = GeminiClient(key)
+        prefetchClient = client
+        thread(name = "gemini-prefetch") {
+            runCatching { ensureUploaded(client) } // errors show up when a question is asked
+            main.post { prefetching = false }
+        }
+    }
+
+    /** Error card buttons. */
+    private fun retry(answer: ChatAdapter.Message) {
+        if (busy) return
+        val i = adapter.messages.indexOf(answer)
+        if (i < 1) return
+        adapter.messages.removeAt(i)
+        adapter.messages.removeAt(i - 1)
+        adapter.notifyItemRangeRemoved(i - 1, 2)
+        ask(answer.retryShown, answer.retryPrompt)
+    }
 
     private class Turn(val user: Boolean, val text: String)
 
@@ -226,9 +296,7 @@ class AiActivity : Activity() {
         val arr = JSONArray()
         turns.forEachIndexed { index, t ->
             val parts = JSONArray()
-            if (index == 0) {
-                parts.put(JSONObject().put("file_data", JSONObject().put("mime_type", "application/pdf").put("file_uri", fileUri)))
-            }
+            if (index == 0) parts.put(documentPart(fileUri))
             parts.put(JSONObject().put("text", t.text))
             arr.put(JSONObject().put("role", if (t.user) "user" else "model").put("parts", parts))
         }
@@ -244,7 +312,8 @@ class AiActivity : Activity() {
         }
         return "You are a helpful reading assistant. The user is reading the attached document \"$docName\". " +
             "Answer using the document. If something is not in the document, say so briefly and then give your best general answer. " +
-            "Mention page numbers when it helps. Use clear Markdown: short paragraphs, bullet points, **bold** for key terms. $language"
+            "Mention page numbers when it helps. Use clear Markdown: short paragraphs, bullet points, **bold** for key terms. " +
+            "Write every mathematical expression in LaTeX: inline as \$...\$ and larger formulas on their own line as \$\$...\$\$. $language"
     }
 
     // ------------------------------------------------------------------ ui helpers
@@ -261,7 +330,14 @@ class AiActivity : Activity() {
 
     private fun setBusy(b: Boolean) {
         busy = b
-        send.setImageResource(if (b) R.drawable.ic_stop else R.drawable.ic_send)
+        send.setImageResource(if (b) R.drawable.ic_stop else R.drawable.ic_arrow_up)
+        updateSendButton()
+    }
+
+    /** Send looks disabled while the box is empty (Stop is always active). */
+    private fun updateSendButton() {
+        val active = busy || input.text.isNotBlank()
+        send.alpha = if (active) 1f else 0.35f
     }
 
     private fun stop() {
@@ -317,15 +393,26 @@ class AiActivity : Activity() {
         cancelled.set(true)
         main.removeCallbacksAndMessages(null)
         activeClient?.let { c -> thread(name = "gemini-stop") { c.cancel() } }
+        prefetchClient?.let { c -> thread(name = "gemini-stop") { c.cancel() } }
         super.onDestroy()
     }
 
     companion object {
         const val EXTRA_URI = "uri"
         const val EXTRA_NAME = "name"
+        const val EXTRA_TEXT_FILE = "text_file"
+        private const val TEXT_DOC = "text"
 
         fun open(activity: Activity, uri: String, name: String) {
             activity.startActivity(Intent(activity, AiActivity::class.java).putExtra(EXTRA_URI, uri).putExtra(EXTRA_NAME, name))
+        }
+
+        /** Word/Excel: chat about the document's extracted text (in [textFile]). */
+        fun openText(activity: Activity, uri: String, name: String, textFile: String) {
+            activity.startActivity(
+                Intent(activity, AiActivity::class.java)
+                    .putExtra(EXTRA_URI, uri).putExtra(EXTRA_NAME, name).putExtra(EXTRA_TEXT_FILE, textFile)
+            )
         }
 
         private const val PROMPT_SUMMARY =

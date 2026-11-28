@@ -71,7 +71,27 @@ android {
     }
 }
 
+// KaTeX (math rendering for AI answers) comes from Maven Central as a WebJar and is copied
+// into the app's assets at build time: katex.min.js, katex.min.css and the woff2 fonts.
+val katex: Configuration by configurations.creating { isTransitive = false }
+val katexAssets = layout.buildDirectory.dir("generated/katexAssets")
+val copyKatex by tasks.registering(Copy::class) {
+    from({ zipTree(katex.singleFile) }) {
+        include("**/dist/katex.min.js", "**/dist/katex.min.css", "**/dist/fonts/*.woff2")
+        eachFile {
+            val segs = relativePath.segments
+            val dist = segs.indexOf("dist")
+            relativePath = RelativePath(true, *segs.drop(dist + 1).toTypedArray())
+        }
+        includeEmptyDirs = false
+    }
+    into(katexAssets.map { it.dir("katex") })
+}
+android.sourceSets.getByName("main").assets.srcDir(katexAssets)
+tasks.named("preBuild") { dependsOn(copyKatex) }
+
 dependencies {
+    katex("org.webjars.npm:katex:0.16.22")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     // Camera document scanner (multi-page, auto crop) from Google Play services.

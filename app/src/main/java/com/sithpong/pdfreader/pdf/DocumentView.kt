@@ -414,8 +414,14 @@ class DocumentView @JvmOverloads constructor(
         val page = if (horizontal) {
             if (scale <= 1.01f) (sx / width).roundToInt().coerceIn(0, pageCount - 1) else hPage
         } else {
-            val centerY = (sy + height / 2f) / scale
-            firstPageWithBottomAfter(centerY)
+            val (y0, y1) = yBounds()
+            when {
+                // At the very end the last page may be too short to reach the screen centre:
+                // still count it as the current page (so "9 / 9" shows and its thumbnail lights up).
+                y1 > y0 && sy >= y1 - 1f -> pageCount - 1
+                sy <= y0 + 1f -> 0
+                else -> firstPageWithBottomAfter((sy + height / 2f) / scale)
+            }
         }
         if (page != currentPage) {
             currentPage = page

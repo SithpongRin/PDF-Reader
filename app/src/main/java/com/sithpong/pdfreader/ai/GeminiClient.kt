@@ -168,10 +168,34 @@ class GeminiClient(private val apiKey: String) {
         isCancelled: () -> Boolean,
         onText: (String) -> Unit,
     ): String {
+        // Ask the model to think briefly: answers start much sooner. Models that don't accept
+        // the setting reply 400; then simply ask again without it.
+        val thinking = fastThinking(model)
+        if (thinking != null) {
+            try {
+                return streamOnce(model, system, contents, thinking, isCancelled, onText)
+            } catch (e: ApiException) {
+                val rejected = e.code == 400 && e.message?.contains("think", ignoreCase = true) == true
+                if (!rejected) throw e
+            }
+        }
+        return streamOnce(model, system, contents, null, isCancelled, onText)
+    }
+
+    private fun streamOnce(
+        model: String,
+        system: String,
+        contents: JSONArray,
+        thinking: JSONObject?,
+        isCancelled: () -> Boolean,
+        onText: (String) -> Unit,
+    ): String {
+        val config = JSONObject().put("temperature", 0.4)
+        if (thinking != null) config.put("thinkingConfig", thinking)
         val body = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
             .put("contents", contents)
-            .put("generationConfig", JSONObject().put("temperature", 0.4))
+            .put("generationConfig", config)
         val conn = connect("POST", "$BASE/$model:streamGenerateContent?alt=sse").apply {
             setRequestProperty("Content-Type", "application/json")
             readTimeout = 180_000
@@ -258,6 +282,20 @@ class GeminiClient(private val apiKey: String) {
         private const val UPLOAD = "https://generativelanguage.googleapis.com/upload/v1beta"
         private val BLOCK_REASONS = setOf("SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII", "OTHER")
         private val EXCLUDE = listOf("embedding", "aqa", "tts", "image-generation", "-image", "imagen", "live", "audio", "robotics")
+
+        /**
+         * Low-thinking settings per model family: Gemini 3+ uses a thinking level, 2.5 a token
+         * budget (Flash can turn thinking off, Pro needs at least 128). Older models: none.
+         */
+        fun fastThinking(model: String): JSONObject? {
+            val v = versionOf(model)
+            return when {
+                v >= 3.0 -> JSONObject().put("thinkingLevel", "low")
+                v >= 2.5 && model.contains("pro") -> JSONObject().put("thinkingBudget", 128)
+                v >= 2.5 -> JSONObject().put("thinkingBudget", 0)
+                else -> null
+            }
+        }
 
         /** "models/gemini-2.5-flash" -> 2.5 for sorting. */
         private fun versionOf(name: String): Double =

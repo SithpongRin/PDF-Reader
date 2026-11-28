@@ -15,6 +15,23 @@ object OfficeHtml {
             "<style>body{font-family:sans-serif;-webkit-text-size-adjust:100%;word-wrap:break-word}$css</style>" +
             "</head><body><div class=\"doc\">$body</div></body></html>"
 
+    /**
+     * Plain text of a converted document for the AI: paragraphs on their own lines, table cells
+     * separated by tabs and rows by new lines (so spreadsheets stay readable), images dropped.
+     */
+    fun toPlainText(html: String, maxChars: Int = 400_000): String {
+        var s = html.substringAfter("<body>", html).substringBefore("</body>")
+        s = s.replace(Regex("<img[^>]*>"), "")
+            .replace(Regex("(?i)<br\\s*/?>"), "\n")
+            .replace(Regex("(?i)</(p|h[1-6]|div|tr|table)>"), "\n")
+            .replace(Regex("(?i)</t[dh]>"), "\t")
+            .replace(Regex("<[^>]+>"), "")
+            .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+            .replace("&emsp;", "\t").replace("&ensp;", " ").replace("&nbsp;", " ").replace("&amp;", "&")
+        s = s.lines().joinToString("\n") { it.trimEnd() }.replace(Regex("\n{3,}"), "\n\n").trim()
+        return if (s.length > maxChars) s.take(maxChars) + "\n…(document cut here)" else s
+    }
+
     fun escape(s: String): String {
         val sb = StringBuilder(s.length + 16)
         for (c in s) when (c) {
