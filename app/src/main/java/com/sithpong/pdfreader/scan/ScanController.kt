@@ -31,14 +31,58 @@ class ScanController(
     private val onSaved: (uri: Uri, name: String, pages: Int) -> Unit,
 ) {
 
+    // Pages collected so far. "Add pages" on the save screen keeps them and scans / picks more.
+    private var pending: ArrayList<Uri>? = null
+    private var pendingName: String? = null
+
     fun showChooser() {
+        pending = null
+        pendingName = null
+        clearPageCopies()
+        chooseSource()
+    }
+
+    private fun chooseSource() {
         AlertDialog.Builder(activity)
-            .setTitle(R.string.scan_title)
+            .setTitle(if (pending == null) R.string.scan_title else R.string.add_pages)
             .setItems(arrayOf(activity.getString(R.string.scan_camera), activity.getString(R.string.scan_images))) { _, which ->
                 if (which == 0) startCamera() else pickImages()
             }
+            // Backing out while adding returns to the save screen with the pages so far.
+            .setOnCancelListener { reopenPending() }
             .show()
     }
+
+    private val room get() = (MAX_PAGES - (pending?.size ?: 0)).coerceAtLeast(1)
+
+    private fun reopenPending() {
+        val pages = pending ?: return
+        showSaveDialog(pages, pendingName ?: ScanSaver.defaultName("Scan"))
+    }
+
+    /** Adds new pages to what was collected before and shows the save screen. */
+    private fun addPages(newPages: List<Uri>, defaultName: String) {
+        val all = pending ?: ArrayList()
+        all.addAll(newPages.take(room))
+        pending = all
+        val name = pendingName ?: defaultName
+        pendingName = name
+        showSaveDialog(all, name)
+    }
+
+    // The scanner may reuse its own page files in its next session: keep copies in our cache.
+    private val pageDir get() = java.io.File(activity.cacheDir, "scan_pages")
+
+    private fun clearPageCopies() {
+        pageDir.listFiles()?.forEach { it.delete() }
+    }
+
+    private fun copyPage(uri: Uri): Uri? = runCatching {
+        pageDir.mkdirs()
+        val f = java.io.File(pageDir, "p${System.nanoTime()}.jpg")
+        activity.contentResolver.openInputStream(uri)!!.use { input -> f.outputStream().use { input.copyTo(it) } }
+        Uri.fromFile(f)
+    }.getOrNull()
 
     // ------------------------------------------------------------------ camera
 
@@ -46,7 +90,7 @@ class ScanController(
         val options = GmsDocumentScannerOptions.Builder()
             .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
             .setGalleryImportAllowed(true)
-            .setPageLimit(MAX_PAGES)
+            .setPageLimit(room)
             // Page images (not a ready PDF) so the save dialog can enhance them.
             .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
             .build()
@@ -77,7 +121,8 @@ class ScanController(
             .setTitle(R.string.scan_camera)
             .setMessage(R.string.scanner_unavailable)
             .setPositiveButton(R.string.scan_images) { _, _ -> pickImages() }
-            .setNegativeButton(R.string.cancel, null)
+            .setNegativeButton(R.string.cancel) { _, _ -> reopenPending() }
+            .setOnCancelListener { reopenPending() }
             .show()
     }
 
@@ -87,7 +132,7 @@ class ScanController(
         val intent = if (Build.VERSION.SDK_INT >= 33) {
             Intent(MediaStore.ACTION_PICK_IMAGES)
                 .setType("image/*") // photos only, no videos
-                .putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, minOf(MAX_PAGES, MediaStore.getPickImagesMaxLimit()))
+                .putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, minOf(room, MediaStore.getPickImagesMaxLimit()).coerceAtLeast(2))
         } else {
             Intent(Intent.ACTION_GET_CONTENT).apply {
                 type = "image/*"
@@ -109,19 +154,19 @@ class ScanController(
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         when (requestCode) {
             REQ_SCAN -> {
-                if (resultCode == Activity.RESULT_OK) {
-                    val pages = GmsDocumentScanningResult.fromActivityResultIntent(data)?.pages.orEmpty().map { it.imageUri }
-                    if (pages.isNotEmpty()) showSaveDialog(pages, ScanSaver.defaultName("Scan"))
-                }
+                val pages = if (resultCode == Activity.RESULT_OK) {
+                    GmsDocumentScanningResult.fromActivityResultIntent(data)?.pages.orEmpty().mapNotNull { copyPage(it.imageUri) }
+                } else emptyList()
+                if (pages.isNotEmpty()) addPages(pages, ScanSaver.defaultName("Scan")) else reopenPending()
                 return true
             }
             REQ_IMAGES -> {
+                val uris = ArrayList<Uri>()
                 if (resultCode == Activity.RESULT_OK && data != null) {
-                    val uris = ArrayList<Uri>()
                     data.clipData?.let { clip -> for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri) }
                     if (uris.isEmpty()) data.data?.let { uris.add(it) }
-                    if (uris.isNotEmpty()) showSaveDialog(uris.take(MAX_PAGES), ScanSaver.defaultName("Images"))
                 }
+                if (uris.isNotEmpty()) addPages(uris, ScanSaver.defaultName("Images")) else reopenPending()
                 return true
             }
         }
@@ -140,6 +185,7 @@ class ScanController(
             visibility = if (images.size > 1) View.VISIBLE else View.GONE
         }
         nameField.setText(defaultName)
+        nameField.setSelection(nameField.text.length)
 
         val prefs = activity.getSharedPreferences("scan", Context.MODE_PRIVATE)
         var filter = ScanFilter.entries.firstOrNull { it.name == prefs.getString("filter", null) } ?: ScanFilter.ENHANCED
@@ -170,6 +216,7 @@ class ScanController(
         }
         fun select(f: ScanFilter) {
             filter = f
+            prefs.edit().putString("filter", f.name).apply()
             tabs.forEachIndexed { i, t ->
                 val on = ScanFilter.entries[i] == f
                 t.setBackgroundResource(if (on) R.drawable.bg_tab_selected else 0)
@@ -182,20 +229,31 @@ class ScanController(
         tabs.forEachIndexed { i, t -> t.setOnClickListener { select(ScanFilter.entries[i]) } }
         select(filter)
 
-        AlertDialog.Builder(activity)
+        val dialog = AlertDialog.Builder(activity)
             .setTitle(R.string.save_as)
             .setView(view)
             .setPositiveButton(R.string.save) { _, _ ->
-                prefs.edit().putString("filter", filter.name).apply()
                 val name = nameField.text.toString().trim().ifEmpty { defaultName }
                 val chosen = filter
-                runSaving(name, total = images.size) { out, progress ->
-                    ImagesToPdf.convert(activity, images, out, chosen, progress)
+                val pages = images.toList()
+                pending = null
+                pendingName = null
+                runSaving(name, total = pages.size) { out, progress ->
+                    ImagesToPdf.convert(activity, pages, out, chosen, progress)
                 }
             }
-            .setNegativeButton(R.string.cancel, null)
+            .setNegativeButton(R.string.cancel) { _, _ -> pending = null; pendingName = null }
+            .setOnCancelListener { pending = null; pendingName = null }
             .setOnDismissListener { shown = null; cache.clear() }
-            .show()
+            .create()
+        // "Add pages" (left button) keeps the pages and the typed name, then scans / picks more.
+        if (images.size < MAX_PAGES) {
+            dialog.setButton(AlertDialog.BUTTON_NEUTRAL, activity.getString(R.string.add_pages)) { _, _ ->
+                pendingName = nameField.text.toString().trim().ifEmpty { defaultName }
+                chooseSource()
+            }
+        }
+        dialog.show()
     }
 
     /** Shows a progress dialog while [work] writes the PDF on a background thread. */
