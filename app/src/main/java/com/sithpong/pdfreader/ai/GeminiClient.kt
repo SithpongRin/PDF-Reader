@@ -175,18 +175,23 @@ class GeminiClient(private val apiKey: String) {
         isCancelled: () -> Boolean,
         onText: (String) -> Unit,
     ): String {
-        // Ask the model to think briefly: answers start much sooner. Models that don't accept
-        // the setting reply 400; then simply ask again without it.
-        val thinking = fastThinking(model)
-        if (thinking != null) {
+        // Ask the model to think as little as possible: answers start much sooner. Models that
+        // don't accept a setting reply 400; then try the next one, and finally none at all.
+        // What worked is remembered, so later questions don't pay for the rejected tries.
+        val options: List<JSONObject?> = workingThinking[model]?.let { listOf(it.takeIf { c -> c !== NO_THINKING_CONFIG }) }
+            ?: (fastThinking(model) + listOf(null))
+        for ((i, thinking) in options.withIndex()) {
             try {
-                return streamOnce(model, system, contents, thinking, isCancelled, onText)
+                val answer = streamOnce(model, system, contents, thinking, isCancelled, onText)
+                workingThinking[model] = thinking ?: NO_THINKING_CONFIG
+                return answer
             } catch (e: ApiException) {
                 val rejected = e.code == 400 && e.message?.contains("think", ignoreCase = true) == true
-                if (!rejected) throw e
+                if (rejected) workingThinking.remove(model)
+                if (!rejected || i == options.lastIndex) throw e
             }
         }
-        return streamOnce(model, system, contents, null, isCancelled, onText)
+        throw IllegalStateException("unreachable")
     }
 
     private fun streamOnce(
@@ -313,17 +318,24 @@ class GeminiClient(private val apiKey: String) {
             }
         }
 
+        /** Thinking setting that worked per model, so a rejected one isn't sent again. */
+        private val workingThinking = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
+        private val NO_THINKING_CONFIG = JSONObject() // stands for "send none" (the map can't hold null)
+
         /**
-         * Low-thinking settings per model family: Gemini 3+ uses a thinking level, 2.5 a token
-         * budget (Flash can turn thinking off, Pro needs at least 128). Older models: none.
+         * Fastest thinking settings to try, best first. Gemini 3+ Flash / Flash-Lite: "minimal"
+         * (almost no thinking), else "low"; Pro only allows "low". 2.5 uses a token budget
+         * (Flash can turn thinking off, Pro needs at least 128). Older models: none.
          */
-        fun fastThinking(model: String): JSONObject? {
+        fun fastThinking(model: String): List<JSONObject> {
             val v = versionOf(model)
+            val pro = model.contains("pro")
             return when {
-                v >= 3.0 -> JSONObject().put("thinkingLevel", "low")
-                v >= 2.5 && model.contains("pro") -> JSONObject().put("thinkingBudget", 128)
-                v >= 2.5 -> JSONObject().put("thinkingBudget", 0)
-                else -> null
+                v >= 3.0 && !pro -> listOf(JSONObject().put("thinkingLevel", "minimal"), JSONObject().put("thinkingLevel", "low"))
+                v >= 3.0 -> listOf(JSONObject().put("thinkingLevel", "low"))
+                v >= 2.5 && pro -> listOf(JSONObject().put("thinkingBudget", 128))
+                v >= 2.5 -> listOf(JSONObject().put("thinkingBudget", 0))
+                else -> emptyList()
             }
         }
 

@@ -76,6 +76,13 @@
     <string name="scan_images">Images from gallery</string>
     <string name="scanner_unavailable">The camera scanner needs Google Play services. You can still make a PDF from photos in your gallery.</string>
     <string name="save_as">Save as</string>
+    <string name="save">Save</string>
+    <string name="file_name">File name</string>
+    <string name="scan_preview">Preview of the first page</string>
+    <string name="filter_original">Original</string>
+    <string name="filter_enhanced">Enhanced</string>
+    <string name="filter_bw">B&amp;W</string>
+    <string name="pages_count">%1$d pages</string>
     <string name="saving_pdf">Creating PDF…</string>
     <string name="saved_to">Saved to Download/%1$s</string>
     <string name="save_failed">Could not create the PDF.</string>

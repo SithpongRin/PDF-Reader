@@ -2,11 +2,16 @@ package com.sithpong.pdfreader.scan
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.view.Gravity
+import android.view.View
+import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -15,7 +20,6 @@ import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
 import com.sithpong.pdfreader.R
-import com.sithpong.pdfreader.showRenameDialog
 import kotlin.concurrent.thread
 
 /**
@@ -43,7 +47,8 @@ class ScanController(
             .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
             .setGalleryImportAllowed(true)
             .setPageLimit(MAX_PAGES)
-            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_PDF)
+            // Page images (not a ready PDF) so the save dialog can enhance them.
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
             .build()
         GmsDocumentScanning.getClient(options).getStartScanIntent(activity)
             .addOnSuccessListener { sender ->
@@ -105,8 +110,8 @@ class ScanController(
         when (requestCode) {
             REQ_SCAN -> {
                 if (resultCode == Activity.RESULT_OK) {
-                    val pdf = GmsDocumentScanningResult.fromActivityResultIntent(data)?.pdf
-                    if (pdf != null) saveScan(pdf.uri, pdf.pageCount)
+                    val pages = GmsDocumentScanningResult.fromActivityResultIntent(data)?.pages.orEmpty().map { it.imageUri }
+                    if (pages.isNotEmpty()) showSaveDialog(pages, ScanSaver.defaultName("Scan"))
                 }
                 return true
             }
@@ -115,7 +120,7 @@ class ScanController(
                     val uris = ArrayList<Uri>()
                     data.clipData?.let { clip -> for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri) }
                     if (uris.isEmpty()) data.data?.let { uris.add(it) }
-                    if (uris.isNotEmpty()) saveImages(uris.take(MAX_PAGES))
+                    if (uris.isNotEmpty()) showSaveDialog(uris.take(MAX_PAGES), ScanSaver.defaultName("Images"))
                 }
                 return true
             }
@@ -123,25 +128,74 @@ class ScanController(
         return false
     }
 
-    private fun saveScan(pdf: Uri, pages: Int) {
-        askName(ScanSaver.defaultName("Scan")) { name ->
-            runSaving(name, total = 0) { out, _ ->
-                activity.contentResolver.openInputStream(pdf)!!.use { it.copyTo(out, 256 * 1024) }
-                pages
+    /** Preview of page 1 with Original / Enhanced / B&W, and the file name; Save writes the PDF. */
+    private fun showSaveDialog(images: List<Uri>, defaultName: String) {
+        if (!alive) return
+        val view = activity.layoutInflater.inflate(R.layout.dialog_scan_save, null)
+        val preview = view.findViewById<ImageView>(R.id.preview)
+        val spinner = view.findViewById<View>(R.id.previewProgress)
+        val nameField = view.findViewById<EditText>(R.id.name)
+        view.findViewById<TextView>(R.id.pageCount).apply {
+            text = activity.getString(R.string.pages_count, images.size)
+            visibility = if (images.size > 1) View.VISIBLE else View.GONE
+        }
+        nameField.setText(defaultName)
+
+        val prefs = activity.getSharedPreferences("scan", Context.MODE_PRIVATE)
+        var filter = ScanFilter.entries.firstOrNull { it.name == prefs.getString("filter", null) } ?: ScanFilter.ENHANCED
+        val tabs = listOf(R.id.fOriginal, R.id.fEnhanced, R.id.fBw).map { view.findViewById<TextView>(it) }
+
+        // Previews are made off the main thread from one small decode of page 1.
+        val cache = HashMap<ScanFilter, Bitmap>()
+        var base: Bitmap? = null
+        var shown: ScanFilter? = null
+        val lock = Object()
+        fun showPreview(f: ScanFilter) {
+            shown = f
+            cache[f]?.let { preview.setImageBitmap(it); spinner.visibility = View.GONE; return }
+            spinner.visibility = View.VISIBLE
+            thread(name = "scan-preview") {
+                val bmp = synchronized(lock) {
+                    val src = base ?: ImagesToPdf.decodePreview(activity, images[0]).also { base = it }
+                    src?.let { ImagesToPdf.applyFilter(it, f, recycleSource = false) }
+                }
+                activity.runOnUiThread {
+                    if (bmp != null) cache[f] = bmp
+                    if (shown == f && alive) {
+                        spinner.visibility = View.GONE
+                        preview.setImageBitmap(bmp)
+                    }
+                }
             }
         }
-    }
-
-    private fun saveImages(images: List<Uri>) {
-        askName(ScanSaver.defaultName("Images")) { name ->
-            runSaving(name, total = images.size) { out, progress ->
-                ImagesToPdf.convert(activity, images, out, progress)
+        fun select(f: ScanFilter) {
+            filter = f
+            tabs.forEachIndexed { i, t ->
+                val on = ScanFilter.entries[i] == f
+                t.setBackgroundResource(if (on) R.drawable.bg_tab_selected else 0)
+                t.setTextColor(activity.getColor(if (on) R.color.text else R.color.text_secondary))
+                t.paint.isFakeBoldText = on
+                t.invalidate()
             }
+            showPreview(f)
         }
-    }
+        tabs.forEachIndexed { i, t -> t.setOnClickListener { select(ScanFilter.entries[i]) } }
+        select(filter)
 
-    private fun askName(default: String, onName: (String) -> Unit) {
-        showRenameDialog(activity, default, title = R.string.save_as) { onName(it) }
+        AlertDialog.Builder(activity)
+            .setTitle(R.string.save_as)
+            .setView(view)
+            .setPositiveButton(R.string.save) { _, _ ->
+                prefs.edit().putString("filter", filter.name).apply()
+                val name = nameField.text.toString().trim().ifEmpty { defaultName }
+                val chosen = filter
+                runSaving(name, total = images.size) { out, progress ->
+                    ImagesToPdf.convert(activity, images, out, chosen, progress)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .setOnDismissListener { shown = null; cache.clear() }
+            .show()
     }
 
     /** Shows a progress dialog while [work] writes the PDF on a background thread. */

@@ -340,6 +340,8 @@ class AiActivity : Activity() {
         }
         return "You are a helpful reading assistant. The user is reading the attached document \"$docName\". " +
             "Answer using the document. If something is not in the document, say so briefly and then give your best general answer. " +
+            "Be concise: start with the direct answer in the first sentence, and keep it short unless the user asks for detail " +
+            "or asks for a summary, explanation or quiz. " +
             "Mention page numbers when it helps. Use clear Markdown: short paragraphs, bullet points, **bold** for key terms. " +
             "Write every mathematical expression in LaTeX: inline as \$...\$ and larger formulas on their own line as \$\$...\$\$. $language"
     }

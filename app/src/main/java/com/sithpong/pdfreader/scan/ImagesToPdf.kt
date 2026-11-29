@@ -19,19 +19,27 @@ import kotlin.math.roundToInt
  */
 object ImagesToPdf {
 
-    private const val MAX_SIDE = 2000      // px; plenty for reading and printing
+    private const val MAX_SIDE = 2000      // px; ~240 dpi on A4, and the filters fit in memory
     private const val JPEG_QUALITY = 85
     private const val PAGE_WIDTH = 595f    // pt (A4 width)
+    private const val PREVIEW_SIDE = 1000
 
     /** Blocking. Writes the PDF to [out]; returns the number of pages written. */
-    fun convert(context: Context, images: List<Uri>, out: OutputStream, progress: (Int, Int) -> Unit = { _, _ -> }): Int {
+    fun convert(
+        context: Context,
+        images: List<Uri>,
+        out: OutputStream,
+        filter: ScanFilter = ScanFilter.ORIGINAL,
+        progress: (Int, Int) -> Unit = { _, _ -> },
+    ): Int {
         val writer = JpegPdfWriter(out)
         var pages = 0
         images.forEachIndexed { i, uri ->
             progress(i, images.size)
-            val bmp = decode(context, uri) ?: return@forEachIndexed
+            val bmp = decode(context, uri)?.let { applyFilter(it, filter) } ?: return@forEachIndexed
             val jpeg = ByteArrayOutputStream().use { b ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, b)
+                // Cleaned pages are mostly flat white: higher quality keeps letter edges free of JPEG blur.
+                bmp.compress(Bitmap.CompressFormat.JPEG, if (filter == ScanFilter.ORIGINAL) JPEG_QUALITY else 92, b)
                 b.toByteArray()
             }
             writer.addPage(jpeg, bmp.width, bmp.height, PAGE_WIDTH, PAGE_WIDTH * bmp.height / bmp.width)
@@ -43,14 +51,34 @@ object ImagesToPdf {
         return pages
     }
 
-    /** Decode at most [MAX_SIDE] px, upright (camera rotation applied), on white. */
-    private fun decode(context: Context, uri: Uri): Bitmap? = try {
+    /** Small decoded copy of [uri] for the save dialog's preview. */
+    fun decodePreview(context: Context, uri: Uri): Bitmap? = decode(context, uri, PREVIEW_SIDE)
+
+    /** Returns a filtered copy ([src] is recycled), or [src] itself for ORIGINAL / when memory runs out. */
+    fun applyFilter(src: Bitmap, filter: ScanFilter, recycleSource: Boolean = true): Bitmap {
+        if (filter == ScanFilter.ORIGINAL) return src
+        return try {
+            val w = src.width
+            val h = src.height
+            val px = IntArray(w * h)
+            src.getPixels(px, 0, w, 0, 0, w, h)
+            val outPx = filter.apply(px, w, h)
+            val out = Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
+            if (recycleSource) src.recycle()
+            out
+        } catch (_: OutOfMemoryError) {
+            src
+        }
+    }
+
+    /** Decode at most [maxSide] px, upright (camera rotation applied), on white. */
+    private fun decode(context: Context, uri: Uri, maxSide: Int = MAX_SIDE): Bitmap? = try {
         val bmp = if (Build.VERSION.SDK_INT >= 28) {
             val src = ImageDecoder.createSource(context.contentResolver, uri)
             ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
                 val w = info.size.width
                 val h = info.size.height
-                val scale = MAX_SIDE.toFloat() / max(w, h)
+                val scale = maxSide.toFloat() / max(w, h)
                 if (scale < 1f) {
                     // coerceAtLeast(1): very long panoramas must not round a side to 0 px.
                     decoder.setTargetSize((w * scale).roundToInt().coerceAtLeast(1), (h * scale).roundToInt().coerceAtLeast(1))
@@ -58,7 +86,7 @@ object ImagesToPdf {
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             } // ImageDecoder applies the EXIF rotation itself.
         } else {
-            decodeLegacy(context, uri)
+            decodeLegacy(context, uri, maxSide)
         }
         bmp?.let { flattenOnWhite(it) }
     } catch (_: Exception) {
@@ -67,12 +95,12 @@ object ImagesToPdf {
         null
     }
 
-    private fun decodeLegacy(context: Context, uri: Uri): Bitmap? {
+    private fun decodeLegacy(context: Context, uri: Uri, maxSide: Int): Bitmap? {
         val cr = context.contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / sample > MAX_SIDE * 2) sample *= 2
+        while (max(bounds.outWidth, bounds.outHeight) / sample > maxSide * 2) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         var bmp = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
         // A broken EXIF header must not drop the image: just don't rotate it.
@@ -86,7 +114,7 @@ object ImagesToPdf {
                 }
             }
         }.getOrNull() ?: 0f
-        val scale = minOf(1f, MAX_SIDE.toFloat() / max(bmp.width, bmp.height))
+        val scale = minOf(1f, maxSide.toFloat() / max(bmp.width, bmp.height))
         if (rotation != 0f || scale < 1f) {
             val m = Matrix().apply { postScale(scale, scale); postRotate(rotation) }
             val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
